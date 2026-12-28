@@ -355,9 +355,18 @@
       }
     }
 
-    const lastIdx = weeks.length - 1;
+    let lastIdx = weeks.length - 1;
+    while (lastIdx > 0 && (
+      (Number(weeklyTotals.smallGroup[lastIdx]) || 0) === 0 &&
+      (Number(weeklyTotals.friends[lastIdx]) || 0) === 0 &&
+      (Number(weeklyTotals.prayer[lastIdx]) || 0) === 0 &&
+      (Number(weeklyTotals.gospelVisit[lastIdx]) || 0) === 0
+    )) {
+      lastIdx -= 1;
+    }
     const latestSmallGroup = lastIdx >= 0 ? Number(weeklyTotals.smallGroup[lastIdx]) || 0 : 0;
     const latestFriends = lastIdx >= 0 ? Number(weeklyTotals.friends[lastIdx]) || 0 : 0;
+    const latestWeekLabel = lastIdx >= 0 ? (weeks[lastIdx] || '') : '';
 
     const unrolledAll = Array.isArray(data && data.unrolledSchools) ? data.unrolledSchools : [];
     const unrolledFiltered = category === 'all'
@@ -381,6 +390,7 @@
       latestSmallGroup,
       latestFriends,
       latestTotal: latestSmallGroup + latestFriends,
+      latestWeekLabel,
       unrolledFiltered,
       unrolledTotal: unrolledAll.length,
       weeks,
@@ -1299,8 +1309,8 @@
           ${renderHeader(DASHBOARD_MODULES.campus, response)}
           <div class="dash-kpi-grid">
             ${renderKpiCard('活躍排數', String(view.activeCount), state.category === 'all' ? `${data.termLabel || ''} 高中/國中/社區排` : `${CATEGORY_LABELS[state.category]}（總計 ${view.totalActiveCount}）`)}
-            ${renderKpiCard('最新週總人數', String(view.latestTotal), `小排 ${view.latestSmallGroup} ＋ 福友 ${view.latestFriends}`)}
-            ${renderKpiCard('福音朋友人數', String(view.latestFriends), '最新一週統計')}
+            ${renderKpiCard('最新週總人數', String(view.latestTotal), `${view.latestWeekLabel ? view.latestWeekLabel + ' · ' : ''}小排 ${view.latestSmallGroup} ＋ 福友 ${view.latestFriends}`)}
+            ${renderKpiCard('福音朋友人數', String(view.latestFriends), view.latestWeekLabel || '最新有紀錄週次')}
             ${renderKpiCard('尚未點名校數', String(view.unrolledFiltered.length), data.unrolledWeekDate || '', view.unrolledFiltered.length > 0)}
           </div>
 

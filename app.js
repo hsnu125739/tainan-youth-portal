@@ -155,7 +155,7 @@
   async function fetchWithTimeout(url, options) {
     const fetchOpts = { ...(options || {}) };
     if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-      fetchOpts.signal = AbortSignal.timeout(15000);
+      fetchOpts.signal = AbortSignal.timeout(30000);
     }
     try {
       return await fetch(url, fetchOpts);
@@ -434,6 +434,25 @@
     container.innerHTML = html;
   }
 
+  function leadingNumber(name) {
+    const m = String(name || '').trim().match(/^(\d+)/);
+    return m ? Number(m[1]) : null;
+  }
+
+  function compareNodeNames(a, b) {
+    const aName = String((a && a.name) || '').trim();
+    const bName = String((b && b.name) || '').trim();
+    const na = leadingNumber(aName);
+    const nb = leadingNumber(bName);
+    const aIsYear = na !== null && na >= 2000 && na <= 2099;
+    const bIsYear = nb !== null && nb >= 2000 && nb <= 2099;
+    if (aIsYear && bIsYear && na !== nb) return nb - na;
+    if (na !== null && nb !== null && na !== nb) return na - nb;
+    if (na !== null && nb === null) return -1;
+    if (na === null && nb !== null) return 1;
+    return aName.localeCompare(bName, 'zh-Hant', { numeric: true });
+  }
+
   function renderSidebarNode(node, expandedIds, activeFolderId, depth) {
     const isActive = activeFolderId === node.id;
     const isExpanded = expandedIds.has(node.id);
@@ -442,7 +461,7 @@
       if (c.type !== 'folder') return false;
       if (c.isArchive && !state.folderView.showArchive && !expandedIds.has(c.id)) return false;
       return true;
-    });
+    }).sort(compareNodeNames);
     const isAlbumRoot = node.name === ALBUM_FOLDER_NAME;
     const showChildren = isExpanded && !isAlbumRoot && childFolders.length > 0 && depth < 4;
 
@@ -807,7 +826,7 @@
     const sortedFiles = visibleChildren.filter(c => c.type !== 'folder');
     const comparator = state.folderView.sortBy === 'modified'
       ? (a, b) => new Date(b.modifiedTime || 0) - new Date(a.modifiedTime || 0)
-      : (a, b) => a.name.localeCompare(b.name, 'zh-Hant', { numeric: true });
+      : compareNodeNames;
     sortedFolders.sort(comparator);
     sortedFiles.sort(comparator);
 
