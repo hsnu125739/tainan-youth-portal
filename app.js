@@ -1,0 +1,1729 @@
+/**
+ * 臺南市召會青少年服事入口網站 — 核心 SPA 路由與 GAS API 客戶端
+ */
+(function () {
+  'use strict';
+
+  const STORAGE_KEYS = {
+    TOKEN: 'portal_token',
+    FAVORITES: 'portal_favorites_v2',
+    COLOR_SCHEME: 'color-scheme',
+    SIDEBAR_COLLAPSED: 'portal_sidebar_collapsed',
+    CACHE_BOOTSTRAP: 'portal_cache_bootstrap_v1',
+    CACHE_DASH_PREFIX: 'portal_cache_dash_v1_'
+  };
+
+  const TYPE_META = {
+    folder: { label: '資料夾', icon: '📁', group: 'folder' },
+    spreadsheet: { label: '試算表', icon: '📊', group: 'spreadsheet' },
+    form: { label: '表單', icon: '📝', group: 'form' },
+    document: { label: '文件', icon: '📄', group: 'doc' },
+    pdf: { label: 'PDF', icon: '📑', group: 'doc' },
+    presentation: { label: '簡報', icon: '📽️', group: 'presentation' },
+    image: { label: '圖片', icon: '🖼️', group: 'other' },
+    video: { label: '影片', icon: '🎬', group: 'other' },
+    other: { label: '連結', icon: '🔗', group: 'other' }
+  };
+
+  const FILTER_LABELS = [
+    { key: 'all', label: '全部類型' },
+    { key: 'folder', label: '資料夾' },
+    { key: 'spreadsheet', label: '試算表' },
+    { key: 'form', label: '表單' },
+    { key: 'doc', label: '文件與 PDF' },
+    { key: 'presentation', label: '簡報' },
+    { key: 'other', label: '其他' }
+  ];
+
+  const ALBUM_FOLDER_NAME = '相簿';
+
+  const config = window.PORTAL_CONFIG || { apiUrl: '', siteTitle: '臺南市召會青少年服事入口網站' };
+  const isOffline = !config.apiUrl || config.apiUrl.trim() === '';
+
+  const state = {
+    token: safeStorageGet(STORAGE_KEYS.TOKEN) || '',
+    bootstrap: null,
+    nodeIndex: new Map(), // id -> { node, parentId, ancestors, isAlbumChild, inArchive }
+    allItems: [],         // 展開後的全樹節點（含 rootFiles 與封存資料夾）供搜尋與收藏查找
+    route: { type: 'home', folderId: '', tab: 'files' },
+    favorites: readJsonStorage(STORAGE_KEYS.FAVORITES, []),
+    folderView: { filterType: 'all', sortBy: 'name', showArchive: false },
+    searchState: { query: '', type: 'all', results: [], selectedIdx: 0 },
+    activeDashReqId: 0,
+    mediaQueryDark: window.matchMedia('(prefers-color-scheme: dark)'),
+    resizeTimer: null
+  };
+
+  document.addEventListener('DOMContentLoaded', init);
+
+  /* ========================================================================
+     1. 初始化與啟動流程
+     ======================================================================== */
+
+  function init() {
+    if (config.siteTitle) document.title = config.siteTitle;
+
+    initThemeSystem();
+    initDialogs();
+    bindStaticEvents();
+    restoreSidebarCollapse();
+
+    window.addEventListener('hashchange', handleRoute);
+    parseRouteFromHash();
+
+    if (isOffline) {
+      updateOfflineIndicators(true);
+      applyBootstrap(config.offlineBootstrap, { persist: false });
+      return;
+    }
+
+    updateOfflineIndicators(false);
+
+    if (!state.token) {
+      openPasscodeDialog();
+      return;
+    }
+
+    // stale-while-revalidate：先渲染本機快取，再背景同步
+    const cached = readJsonStorage(STORAGE_KEYS.CACHE_BOOTSTRAP, null);
+    if (cached && cached.ok) {
+      applyBootstrap(cached, { persist: false });
+    } else {
+      renderBootstrapSkeleton();
+    }
+    fetchBootstrap({ silent: Boolean(cached && cached.ok) });
+  }
+
+  function applyBootstrap(data, options) {
+    if (!data) return;
+    state.bootstrap = data;
+    if (!options || options.persist !== false) {
+      writeJsonStorage(STORAGE_KEYS.CACHE_BOOTSTRAP, data);
+    }
+    rebuildNodeIndex();
+    renderSidebar();
+    renderSidebarFooter();
+    renderBreadcrumbs();
+    renderCurrentView();
+    updateMobileNavState();
+  }
+
+  function rebuildNodeIndex() {
+    state.nodeIndex.clear();
+    state.allItems = [];
+
+    const rootFiles = state.bootstrap?.rootFiles || [];
+    rootFiles.forEach(file => {
+      const entry = {
+        node: { ...file, isArchive: false },
+        parentId: null,
+        ancestors: [],
+        isAlbumChild: false,
+        inArchive: false
+      };
+      state.nodeIndex.set(file.id, entry);
+      state.allItems.push(entry);
+    });
+
+    const walk = (nodes, parentId, ancestors, parentIsAlbum, parentInArchive) => {
+      (nodes || []).forEach(node => {
+        const inArchive = Boolean(parentInArchive || node.isArchive);
+        const entry = {
+          node,
+          parentId,
+          ancestors,
+          isAlbumChild: parentIsAlbum,
+          inArchive
+        };
+        state.nodeIndex.set(node.id, entry);
+        state.allItems.push(entry);
+
+        if (node.type === 'folder' && Array.isArray(node.children) && node.children.length > 0) {
+          const isAlbumRoot = node.name === ALBUM_FOLDER_NAME;
+          walk(node.children, node.id, [...ancestors, node], isAlbumRoot, inArchive);
+        }
+      });
+    };
+
+    walk(state.bootstrap?.tree || [], null, [], false, false);
+  }
+
+  /* ========================================================================
+     2. GAS API 客戶端（POST 採 text/plain 避開 CORS preflight）
+     ======================================================================== */
+
+  async function fetchWithTimeout(url, options) {
+    const fetchOpts = { ...(options || {}) };
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+      fetchOpts.signal = AbortSignal.timeout(15000);
+    }
+    try {
+      return await fetch(url, fetchOpts);
+    } catch (err) {
+      if (err && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+        throw new Error('連線逾時，請確認網路狀態後重試');
+      }
+      throw err;
+    }
+  }
+
+  async function apiGet(action, params) {
+    const url = new URL(config.apiUrl);
+    url.searchParams.set('action', action);
+    url.searchParams.set('token', state.token);
+    if (params) {
+      Object.entries(params).forEach(([k, v]) => {
+        if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, String(v));
+      });
+    }
+
+    const res = await fetchWithTimeout(url.toString(), { method: 'GET' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const json = await res.json();
+    if (!json.ok) {
+      if (json.error === 'UNAUTHORIZED') {
+        handleUnauthorized();
+      }
+      const err = new Error(json.message || json.error || 'API 錯誤');
+      err.code = json.error;
+      throw err;
+    }
+    return json;
+  }
+
+  async function apiPost(action, payload, options) {
+    const url = new URL(config.apiUrl);
+    url.searchParams.set('action', action);
+
+    const res = await fetchWithTimeout(url.toString(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ token: state.token, ...(payload || {}) }),
+      keepalive: Boolean(options && options.keepalive)
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const json = await res.json();
+    if (!json.ok) {
+      if (json.error === 'UNAUTHORIZED') {
+        handleUnauthorized();
+      }
+      const err = new Error(json.message || json.error || 'API 錯誤');
+      err.code = json.error;
+      throw err;
+    }
+    return json;
+  }
+
+  async function fetchBootstrap(options) {
+    try {
+      const data = await apiGet('bootstrap');
+      applyBootstrap(data, { persist: true });
+      if (options && options.notify) {
+        showToast('已更新至最新雲端資料');
+      }
+    } catch (err) {
+      if (err.code === 'UNAUTHORIZED') return;
+      if (!state.bootstrap) {
+        renderFatalError('無法載入雲端資料', err.message, () => fetchBootstrap({ notify: true }));
+      } else if (!options || !options.silent) {
+        showToast(`背景同步失敗：${err.message}`);
+      }
+    }
+  }
+
+  async function verifyAndLogin(passcode) {
+    const submitBtn = document.getElementById('passcode-submit-btn');
+    const errEl = document.getElementById('passcode-error');
+    const input = document.getElementById('passcode-input');
+
+    errEl.hidden = true;
+    submitBtn.disabled = true;
+    submitBtn.textContent = '驗證中…';
+
+    const prevToken = state.token;
+    state.token = passcode;
+
+    try {
+      const url = new URL(config.apiUrl);
+      url.searchParams.set('action', 'bootstrap');
+      url.searchParams.set('token', passcode);
+      const res = await fetchWithTimeout(url.toString(), { method: 'GET' });
+      if (!res.ok) throw new Error(`伺服器回應異常 (${res.status})`);
+      const json = await res.json();
+      if (!json.ok) {
+        state.token = prevToken;
+        errEl.textContent = json.error === 'UNAUTHORIZED' ? '通行碼錯誤，請重新輸入。' : (json.message || '驗證失敗，請稍後再試。');
+        errEl.hidden = false;
+        input.select();
+        return;
+      }
+
+      safeStorageSet(STORAGE_KEYS.TOKEN, passcode);
+      document.getElementById('passcode-dialog').close();
+      input.value = '';
+      applyBootstrap(json, { persist: true });
+      showToast('驗證成功，歡迎使用青少年服事入口網站');
+    } catch (err) {
+      state.token = prevToken;
+      errEl.textContent = `連線失敗：${err.message}`;
+      errEl.hidden = false;
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = '驗證並進入入口網站';
+    }
+  }
+
+  function handleUnauthorized() {
+    safeStorageRemove(STORAGE_KEYS.TOKEN);
+    safeStorageRemove(STORAGE_KEYS.CACHE_BOOTSTRAP);
+    state.token = '';
+    openPasscodeDialog('通行碼已變更或失效，請重新輸入。');
+  }
+
+  function trackFileAccess(item) {
+    if (!item || !item.id || isOffline || !state.token) return;
+    apiPost(
+      'track',
+      {
+        fileId: item.id,
+        fileName: item.name || '',
+        path: item.path || ''
+      },
+      { keepalive: true }
+    ).catch(() => {
+      // 非同步追蹤失敗不影響使用者開啟檔案
+    });
+  }
+
+  async function manualSync() {
+    if (isOffline) {
+      showToast('目前為離線預覽模式，無須同步雲端');
+      return;
+    }
+    const syncBtn = document.getElementById('settings-sync-btn');
+    if (syncBtn) {
+      syncBtn.disabled = true;
+      syncBtn.textContent = '同步中…';
+    }
+    try {
+      const result = await apiPost('sync');
+      clearDashboardCaches();
+      await fetchBootstrap({ silent: true });
+      renderSettingsStatus();
+      showToast(`同步完成：${result.folderCount} 個資料夾、${result.fileCount} 個檔案`);
+    } catch (err) {
+      if (err.code !== 'UNAUTHORIZED') {
+        showToast(`同步失敗：${err.message}`);
+      }
+    } finally {
+      if (syncBtn) {
+        syncBtn.disabled = false;
+        syncBtn.textContent = '立即同步';
+      }
+    }
+  }
+
+  function clearDashboardCaches() {
+    try {
+      const keysToRemove = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith(STORAGE_KEYS.CACHE_DASH_PREFIX)) keysToRemove.push(k);
+      }
+      keysToRemove.forEach(k => localStorage.removeItem(k));
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  /* ========================================================================
+     3. 路由解析與導航
+     ======================================================================== */
+
+  function parseRouteFromHash() {
+    let rawHash = '#';
+    try {
+      rawHash = decodeURIComponent(window.location.hash || '#');
+    } catch (e) {
+      rawHash = '#';
+    }
+    if (rawHash === '#favorites') {
+      state.route = { type: 'favorites', folderId: '', tab: 'files' };
+    } else if (rawHash.startsWith('#drive/')) {
+      const parts = rawHash.slice('#drive/'.length).split('/').filter(Boolean);
+      const folderId = parts[0] || '';
+      const tab = parts[1] === 'dashboard' ? 'dashboard' : 'files';
+      state.route = folderId
+        ? { type: 'folder', folderId, tab }
+        : { type: 'home', folderId: '', tab: 'files' };
+    } else {
+      state.route = { type: 'home', folderId: '', tab: 'files' };
+    }
+  }
+
+  function handleRoute() {
+    const prevFolderId = state.route.folderId;
+    parseRouteFromHash();
+    if (prevFolderId !== state.route.folderId) {
+      state.folderView.filterType = 'all';
+    }
+    closeMobileSidebar();
+    destroyChartsSafe();
+    renderSidebar();
+    renderBreadcrumbs();
+    renderCurrentView();
+    updateMobileNavState();
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }
+
+  function navigateTo(hash) {
+    if (window.location.hash === hash || (hash === '#' && (!window.location.hash || window.location.hash === '#'))) {
+      handleRoute();
+      return;
+    }
+    window.location.hash = hash;
+  }
+
+  /* ========================================================================
+     4. 側邊欄與麵包屑
+     ======================================================================== */
+
+  function renderSidebar() {
+    const container = document.getElementById('sidebar-tree');
+    if (!container) return;
+
+    const { type, folderId } = state.route;
+    const activeEntry = folderId ? state.nodeIndex.get(folderId) : null;
+    const expandedIds = new Set();
+    if (activeEntry) {
+      activeEntry.ancestors.forEach(a => expandedIds.add(a.id));
+      expandedIds.add(activeEntry.node.id);
+    }
+
+    const topFolders = state.bootstrap?.tree || [];
+    const numbered = topFolders
+      .filter(f => /^\d/.test(f.name))
+      .sort((a, b) => parseInt(a.name, 10) - parseInt(b.name, 10));
+    const others = topFolders.filter(f => !/^\d/.test(f.name));
+
+    let html = `
+      <button type="button" class="tree-item ${type === 'home' ? 'active' : ''}" data-nav="#">
+        <span class="tree-item-label">
+          <span class="tree-item-icon" aria-hidden="true">🏠</span>
+          <span class="tree-item-text">首頁總覽</span>
+        </span>
+      </button>
+      <button type="button" class="tree-item ${type === 'favorites' ? 'active' : ''}" data-nav="#favorites">
+        <span class="tree-item-label">
+          <span class="tree-item-icon" aria-hidden="true">⭐</span>
+          <span class="tree-item-text">常用收藏</span>
+        </span>
+        <span class="tree-meta"><span class="tree-badge">${state.favorites.length}</span></span>
+      </button>
+    `;
+
+    if (numbered.length > 0) {
+      html += `<div class="nav-section-title">服事分類</div>`;
+      html += numbered.map(f => renderSidebarNode(f, expandedIds, folderId, 0)).join('');
+    }
+    if (others.length > 0) {
+      html += `<div class="nav-section-title">其他資源庫</div>`;
+      html += others.map(f => renderSidebarNode(f, expandedIds, folderId, 0)).join('');
+    }
+
+    container.innerHTML = html;
+  }
+
+  function renderSidebarNode(node, expandedIds, activeFolderId, depth) {
+    const isActive = activeFolderId === node.id;
+    const isExpanded = expandedIds.has(node.id);
+    const dashMod = getDashboardModule(node);
+    const childFolders = (node.children || []).filter(c => {
+      if (c.type !== 'folder') return false;
+      if (c.isArchive && !state.folderView.showArchive && !expandedIds.has(c.id)) return false;
+      return true;
+    });
+    const isAlbumRoot = node.name === ALBUM_FOLDER_NAME;
+    const showChildren = isExpanded && !isAlbumRoot && childFolders.length > 0 && depth < 4;
+
+    const icon = node.isShortcut ? '↪️' : (isAlbumRoot ? '🖼️' : '📁');
+    const hash = `#drive/${encodeURIComponent(node.id)}`;
+
+    let html = `
+      <button type="button" class="tree-item ${isActive ? 'active' : ''} ${node.isArchive ? 'is-archive' : ''}" data-nav="${escapeAttr(hash)}" title="${escapeAttr(node.name)}">
+        <span class="tree-item-label">
+          <span class="tree-item-icon" aria-hidden="true">${icon}</span>
+          <span class="tree-item-text">${escapeHtml(node.name)}</span>
+        </span>
+        <span class="tree-meta">
+          ${dashMod ? `<span class="tree-dot-dash" title="含數據儀表板" aria-label="含數據儀表板">📊</span>` : ''}
+        </span>
+      </button>
+    `;
+
+    if (showChildren) {
+      html += `<div class="tree-subitems">`;
+      html += childFolders.map(c => renderSidebarNode(c, expandedIds, activeFolderId, depth + 1)).join('');
+      html += `</div>`;
+    }
+    return html;
+  }
+
+  function renderSidebarFooter() {
+    const el = document.getElementById('sidebar-sync-info');
+    if (!el) return;
+    if (isOffline) {
+      el.textContent = '離線預覽模式（去識別化範例）';
+      return;
+    }
+    const ts = state.bootstrap?.lastSyncedAt;
+    el.textContent = ts ? `上次同步：${formatRelativeTime(ts)}` : '尚未同步';
+  }
+
+  function renderBreadcrumbs() {
+    const container = document.getElementById('breadcrumbs-container');
+    if (!container) return;
+
+    const { type, folderId, tab } = state.route;
+    const parts = [
+      `<button type="button" class="breadcrumb-item ${type === 'home' ? 'current' : ''}" data-nav="#">🏠 首頁</button>`
+    ];
+
+    if (type === 'favorites') {
+      parts.push(`<span class="breadcrumb-separator" aria-hidden="true">/</span>`);
+      parts.push(`<span class="breadcrumb-item current" aria-current="page">⭐ 我的常用收藏</span>`);
+    } else if (type === 'folder') {
+      const entry = state.nodeIndex.get(folderId);
+      if (entry) {
+        entry.ancestors.forEach(anc => {
+          parts.push(`<span class="breadcrumb-separator" aria-hidden="true">/</span>`);
+          parts.push(`<button type="button" class="breadcrumb-item" data-nav="#drive/${escapeAttr(encodeURIComponent(anc.id))}">${escapeHtml(anc.name)}</button>`);
+        });
+        parts.push(`<span class="breadcrumb-separator" aria-hidden="true">/</span>`);
+        if (tab === 'dashboard') {
+          parts.push(`<button type="button" class="breadcrumb-item" data-nav="#drive/${escapeAttr(encodeURIComponent(entry.node.id))}">${escapeHtml(entry.node.name)}</button>`);
+          parts.push(`<span class="breadcrumb-separator" aria-hidden="true">/</span>`);
+          parts.push(`<span class="breadcrumb-item current" aria-current="page">📊 數據儀表板</span>`);
+        } else {
+          parts.push(`<span class="breadcrumb-item current" aria-current="page">${escapeHtml(entry.node.name)}</span>`);
+        }
+      }
+    }
+
+    container.innerHTML = parts.join('');
+  }
+
+  /* ========================================================================
+     5. 視圖分發與首頁 7 區塊渲染
+     ======================================================================== */
+
+  function renderCurrentView() {
+    const main = document.getElementById('view-content');
+    if (!main || !state.bootstrap) return;
+
+    const { type, folderId, tab } = state.route;
+    if (type === 'home') {
+      renderHomeView(main);
+    } else if (type === 'favorites') {
+      renderFavoritesView(main);
+    } else if (type === 'folder') {
+      renderFolderView(main, folderId, tab);
+    }
+  }
+
+  function renderBootstrapSkeleton() {
+    const main = document.getElementById('view-content');
+    if (!main) return;
+    main.innerHTML = `
+      <div class="dash-skeleton" aria-label="載入中">
+        <div class="dash-skeleton-kpi" style="height: 92px;"></div>
+        <div class="dash-grid dash-grid--2">
+          <div class="dash-skeleton-chart" style="height: 180px;"></div>
+          <div class="dash-skeleton-chart" style="height: 180px;"></div>
+        </div>
+        <div class="dash-skeleton-chart" style="height: 220px;"></div>
+      </div>
+    `;
+  }
+
+  function renderFatalError(title, message, onRetry) {
+    const main = document.getElementById('view-content');
+    if (!main) return;
+    main.innerHTML = `
+      <div class="empty-state">
+        <div class="empty-state-icon" aria-hidden="true">⚠️</div>
+        <h2 class="empty-state-title">${escapeHtml(title)}</h2>
+        <p class="empty-state-desc">${escapeHtml(message)}</p>
+        <button type="button" class="btn-primary" id="fatal-retry-btn">重新嘗試</button>
+      </div>
+    `;
+    document.getElementById('fatal-retry-btn')?.addEventListener('click', onRetry);
+  }
+
+  function renderHomeView(container) {
+    const bs = state.bootstrap;
+    const favItems = getFavoriteItems();
+    const hotItems = bs.hotItems || [];
+    const pinnedItems = [...(bs.pinned || [])].sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
+    const recentFiles = (bs.recentFiles || []).slice(0, 10);
+    const rootFiles = bs.rootFiles || [];
+    const syncLabel = isOffline
+      ? '離線預覽（去識別化範例資料）'
+      : (bs.lastSyncedAt ? `雲端更新於 ${formatDateTime(bs.lastSyncedAt)}` : '');
+
+    let html = `
+      <!-- ① 整合式橫幅封面 + 公告 -->
+      <section class="hero-banner" aria-label="網站標題">
+        <div class="hero-banner-content">
+          <div class="hero-title-row">
+            <h1 class="hero-title">${escapeHtml(config.siteTitle || '臺南市召會青少年服事入口網站')}</h1>
+            ${syncLabel ? `<span class="hero-sync-meta">${escapeHtml(syncLabel)}</span>` : ''}
+          </div>
+          <p class="hero-subtitle">自動對應 Google Drive 服事目錄、整合五大去識別化統計儀表板與跨裝置高頻常用排行。</p>
+        </div>
+      </section>
+    `;
+
+    if (bs.announcement && bs.announcement.trim()) {
+      html += `
+        <div class="notion-callout" role="note">
+          <span class="callout-icon" aria-hidden="true">📢</span>
+          <div class="callout-text">${escapeHtml(bs.announcement)}</div>
+        </div>
+      `;
+    }
+
+    // ② 近期行事曆與每週固定服事
+    html += `
+      <section aria-labelledby="sec-cal-title">
+        <div class="section-header section-header--compact">
+          <h2 class="section-title" id="sec-cal-title">📅 近期行事曆與每週固定服事</h2>
+          <span class="section-subtitle">未來 30 天重點活動與學期時間軸</span>
+        </div>
+        <div id="home-calendar-mount"></div>
+      </section>
+    `;
+
+    // ③ 我的常用捷徑（手機強制雙欄 50% + 長標題智慧跑馬燈；無收藏時隱藏）
+    if (favItems.length > 0) {
+      html += `
+        <section aria-labelledby="sec-fav-title">
+          <div class="section-header">
+            <h2 class="section-title" id="sec-fav-title">⭐ 我的常用捷徑</h2>
+            <button type="button" class="section-subtitle" data-nav="#favorites">管理收藏 →</button>
+          </div>
+          <div class="favorites-strip">
+            ${favItems.map(item => `
+              <a class="favorite-chip" href="${escapeAttr(sanitizeUrl(item.url))}" target="_blank" rel="noopener noreferrer" data-track-id="${escapeAttr(item.id)}" title="${escapeAttr(item.name)}">
+                <span class="fav-icon" aria-hidden="true">${getTypeIcon(item.type)}</span>
+                <span class="fav-text-wrap"><span class="fav-text-marquee">${escapeHtml(item.name)}</span></span>
+                <span class="fav-arrow" aria-hidden="true">↗</span>
+              </a>
+            `).join('')}
+          </div>
+        </section>
+      `;
+    }
+
+    // ④ 🔥 大家最近常用（跨裝置高頻存取 Top 12）
+    if (hotItems.length > 0) {
+      html += `
+        <section aria-labelledby="sec-hot-title">
+          <div class="section-header">
+            <h2 class="section-title" id="sec-hot-title">🔥 大家最近常用</h2>
+            <span class="section-subtitle">近 30 天全體時間衰減熱門 Top 12</span>
+          </div>
+          <div class="hot-grid">
+            ${hotItems.slice(0, 12).map((item, idx) => `
+              <a class="hot-card" href="${escapeAttr(sanitizeUrl(item.url))}" target="_blank" rel="noopener noreferrer" data-track-id="${escapeAttr(item.id)}" title="${escapeAttr(item.name)}">
+                <span class="hot-rank ${idx < 3 ? 'is-top' : ''}">${idx + 1}</span>
+                <div class="hot-body">
+                  <div class="hot-title">${getTypeIcon(item.type)} ${escapeHtml(item.name)}</div>
+                  <div class="hot-meta">
+                    <span class="hot-path">${escapeHtml(item.path || '根目錄')}</span>
+                  </div>
+                </div>
+                <span class="hot-score" title="近 30 天加權熱度">${Number(item.score || 0).toFixed(1)}</span>
+              </a>
+            `).join('')}
+          </div>
+        </section>
+      `;
+    }
+
+    // ⑤ 📌 管理者置頂焦點（無置頂時完全隱藏不留白）
+    if (pinnedItems.length > 0) {
+      html += `
+        <section aria-labelledby="sec-pinned-title">
+          <div class="section-header">
+            <h2 class="section-title" id="sec-pinned-title">📌 管理者置頂焦點</h2>
+            <div class="carousel-nav-controls">
+              <button type="button" class="carousel-nav-btn" id="pinned-prev-btn" aria-label="上一頁" disabled>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
+              </button>
+              <button type="button" class="carousel-nav-btn" id="pinned-next-btn" aria-label="下一頁">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
+              </button>
+            </div>
+          </div>
+          <div class="pinned-horizontal-row no-scrollbar" id="pinned-carousel">
+            ${pinnedItems.map(item => renderResourceCardHtml(item, { isPinned: true })).join('')}
+          </div>
+        </section>
+      `;
+    }
+
+    // ⑥ 🆕 雲端最近更新 Top 10
+    if (recentFiles.length > 0) {
+      html += `
+        <section aria-labelledby="sec-recent-title">
+          <div class="section-header">
+            <h2 class="section-title" id="sec-recent-title">🆕 雲端最近更新</h2>
+            <span class="section-subtitle">依最後異動時間排序（前 10 筆）</span>
+          </div>
+          <div class="recent-list">
+            ${recentFiles.map(item => `
+              <a class="recent-row" href="${escapeAttr(sanitizeUrl(item.url))}" target="_blank" rel="noopener noreferrer" data-track-id="${escapeAttr(item.id)}">
+                <span class="recent-icon" aria-hidden="true">${getTypeIcon(item.type)}</span>
+                <div class="recent-main">
+                  <div class="recent-name">${escapeHtml(item.name)}</div>
+                  <div class="recent-path">${escapeHtml(item.path || '根目錄')}</div>
+                </div>
+                <span class="recent-time">${escapeHtml(formatRelativeTime(item.modifiedTime))}</span>
+                <span class="recent-arrow" aria-hidden="true">↗</span>
+              </a>
+            `).join('')}
+          </div>
+        </section>
+      `;
+    }
+
+    // ⑦ 📄 總覽核心檔案（根資料夾最外層檔案）
+    if (rootFiles.length > 0) {
+      html += `
+        <section aria-labelledby="sec-root-title">
+          <div class="section-header">
+            <h2 class="section-title" id="sec-root-title">📄 總覽核心檔案</h2>
+            <span class="section-subtitle">雲端最外層共 ${rootFiles.length} 份核心文件</span>
+          </div>
+          <div class="resource-grid">
+            ${rootFiles.map(item => renderResourceCardHtml(item, { showPath: false })).join('')}
+          </div>
+        </section>
+      `;
+    }
+
+    container.innerHTML = html;
+
+    // 渲染首頁行事曆模組（契約：bootstrap.calendarSummary = { updatedAt, sourceUrl, data }）
+    const calMount = document.getElementById('home-calendar-mount');
+    if (calMount && window.PortalDashboard && typeof window.PortalDashboard.renderHomeCalendar === 'function') {
+      if (bs.calendarSummary) {
+        window.PortalDashboard.renderHomeCalendar(calMount, bs.calendarSummary);
+      } else {
+        calMount.innerHTML = `<div class="dash-empty">目前尚未取得行事曆資料。</div>`;
+      }
+    }
+
+    initFavoritesMarquee();
+    initPinnedCarousel();
+  }
+
+  /* ========================================================================
+     6. 任意層級資料夾頁與內嵌子儀表板雙頁籤
+     ======================================================================== */
+
+  function renderFolderView(container, folderId, tab) {
+    const entry = state.nodeIndex.get(folderId);
+    if (!entry || entry.node.type !== 'folder') {
+      container.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-state-icon" aria-hidden="true">📂</div>
+          <h2 class="empty-state-title">找不到此資料夾</h2>
+          <p class="empty-state-desc">資料夾可能已移動、重新命名，或尚未同步。</p>
+          <button type="button" class="btn-primary" data-nav="#">返回首頁</button>
+        </div>
+      `;
+      return;
+    }
+
+    const folder = entry.node;
+    const isAlbumRoot = folder.name === ALBUM_FOLDER_NAME;
+    const dashMod = getDashboardModule(folder);
+    const activeTab = dashMod && tab === 'dashboard' ? 'dashboard' : 'files';
+
+    let html = `
+      <div class="page-header">
+        <div class="page-title-row">
+          <span class="page-icon-large" aria-hidden="true">${folder.isShortcut ? '↪️' : (isAlbumRoot ? '🖼️' : '📁')}</span>
+          <h1 class="page-title">${escapeHtml(folder.name)}</h1>
+          ${entry.inArchive ? `<span class="archive-pill">歷史封存</span>` : ''}
+          ${folder.isShortcut ? `<span class="archive-pill">雲端捷徑</span>` : ''}
+        </div>
+        <p class="page-subtitle">${escapeHtml(folder.path || folder.name)}</p>
+      </div>
+    `;
+
+    // 綁定儀表板的分類於頁首提供乾淨雙頁籤
+    if (dashMod) {
+      const baseHash = `#drive/${encodeURIComponent(folder.id)}`;
+      html += `
+        <div class="view-tabs" role="tablist" aria-label="分類檢視模式">
+          <button type="button" role="tab" id="tab-files" aria-controls="folder-tabpanel" aria-selected="${activeTab === 'files'}" tabindex="${activeTab === 'files' ? 0 : -1}" class="view-tab-btn ${activeTab === 'files' ? 'is-active' : ''}" data-nav="${escapeAttr(baseHash)}">
+            <span aria-hidden="true">📁</span> 資料夾與檔案
+          </button>
+          <button type="button" role="tab" id="tab-dashboard" aria-controls="folder-tabpanel" aria-selected="${activeTab === 'dashboard'}" tabindex="${activeTab === 'dashboard' ? 0 : -1}" class="view-tab-btn ${activeTab === 'dashboard' ? 'is-active' : ''}" data-nav="${escapeAttr(baseHash + '/dashboard')}">
+            <span aria-hidden="true">📊</span> 本組數據儀表板
+          </button>
+        </div>
+      `;
+    }
+
+    if (activeTab === 'dashboard' && dashMod) {
+      html += `<div id="folder-tabpanel" role="tabpanel" aria-labelledby="tab-dashboard"><div id="sub-dashboard-mount"></div></div>`;
+      container.innerHTML = html;
+      bindViewTabsKeyboard(container);
+      loadAndRenderSubDashboard(dashMod.id);
+      return;
+    }
+
+    html += `<div id="folder-tabpanel" ${dashMod ? 'role="tabpanel" aria-labelledby="tab-files"' : ''}>`;
+
+    // 資料夾與檔案瀏覽模式
+    const rawChildren = folder.children || [];
+    const archiveFolderCount = rawChildren.filter(c => c.type === 'folder' && c.isArchive).length;
+
+    // 類型篩選
+    let visibleChildren = rawChildren.filter(c => {
+      if (c.type === 'folder' && c.isArchive && !state.folderView.showArchive && !entry.inArchive) {
+        return false;
+      }
+      if (state.folderView.filterType === 'all') return true;
+      return getFilterGroup(c.type) === state.folderView.filterType;
+    });
+
+    // 排序
+    const sortedFolders = visibleChildren.filter(c => c.type === 'folder');
+    const sortedFiles = visibleChildren.filter(c => c.type !== 'folder');
+    const comparator = state.folderView.sortBy === 'modified'
+      ? (a, b) => new Date(b.modifiedTime || 0) - new Date(a.modifiedTime || 0)
+      : (a, b) => a.name.localeCompare(b.name, 'zh-Hant', { numeric: true });
+    sortedFolders.sort(comparator);
+    sortedFiles.sort(comparator);
+
+    // 工具列（非相簿精簡瀏覽或含篩選/封存時顯示）
+    html += `
+      <div class="folder-toolbar">
+        <div class="toolbar-group" role="group" aria-label="類型篩選">
+          ${FILTER_LABELS.map(f => `
+            <button type="button" class="filter-chip ${state.folderView.filterType === f.key ? 'is-active' : ''}" data-folder-filter="${f.key}">${f.label}</button>
+          `).join('')}
+        </div>
+        <div class="toolbar-group">
+          ${archiveFolderCount > 0 ? `
+            <button type="button" class="archive-toggle-btn ${state.folderView.showArchive ? 'is-active' : ''}" id="toggle-archive-btn" aria-pressed="${state.folderView.showArchive}">
+              <span aria-hidden="true">🗄️</span>
+              <span>${state.folderView.showArchive ? '隱藏歷史封存' : `顯示歷史封存 (${archiveFolderCount})`}</span>
+            </button>
+          ` : ''}
+          <select class="toolbar-select" id="folder-sort-select" aria-label="排序方式">
+            <option value="name" ${state.folderView.sortBy === 'name' ? 'selected' : ''}>依名稱排序</option>
+            <option value="modified" ${state.folderView.sortBy === 'modified' ? 'selected' : ''}>依最近更新</option>
+          </select>
+        </div>
+      </div>
+    `;
+
+    if (archiveFolderCount > 0 && !state.folderView.showArchive && !entry.inArchive) {
+      html += `
+        <div class="archive-notice">
+          <span>已預設折疊 ${archiveFolderCount} 個歷史封存資料夾（早期資料 / 2016–2023）。</span>
+          <button type="button" class="card-action-btn" id="inline-show-archive-btn">立即展開</button>
+        </div>
+      `;
+    }
+
+    if (sortedFolders.length > 0) {
+      html += `
+        <div class="section-header section-header--compact">
+          <h2 class="section-title">${isAlbumRoot ? '🖼️ 活動相簿' : '📂 子資料夾'}</h2>
+          <span class="section-subtitle">${sortedFolders.length} 個</span>
+        </div>
+        <div class="folder-grid">
+          ${sortedFolders.map(sub => renderFolderCardHtml(sub, isAlbumRoot)).join('')}
+        </div>
+      `;
+    }
+
+    if (sortedFiles.length > 0) {
+      html += `
+        <div class="section-header section-header--compact">
+          <h2 class="section-title">📄 檔案與表單</h2>
+          <span class="section-subtitle">${sortedFiles.length} 份</span>
+        </div>
+        <div class="resource-grid">
+          ${sortedFiles.map(file => renderResourceCardHtml(file, { showPath: false })).join('')}
+        </div>
+      `;
+    }
+
+    if (sortedFolders.length === 0 && sortedFiles.length === 0) {
+      html += `
+        <div class="empty-state">
+          <div class="empty-state-icon" aria-hidden="true">📭</div>
+          <h3 class="empty-state-title">${state.folderView.filterType === 'all' ? '此資料夾目前沒有顯示項目' : '沒有符合篩選條件的項目'}</h3>
+          <p class="empty-state-desc">${archiveFolderCount > 0 && !state.folderView.showArchive ? '部分早期資料夾已折疊，可開啟「顯示歷史封存」檢視。' : '嘗試調整篩選條件或返回上一層資料夾。'}</p>
+          ${state.folderView.filterType !== 'all' ? `<button type="button" class="btn-secondary" id="reset-folder-filter-btn">重設篩選</button>` : ''}
+        </div>
+      `;
+    }
+
+    html += `</div>`;
+    container.innerHTML = html;
+    if (dashMod) bindViewTabsKeyboard(container);
+
+    document.getElementById('toggle-archive-btn')?.addEventListener('click', toggleArchiveVisibility);
+    document.getElementById('inline-show-archive-btn')?.addEventListener('click', toggleArchiveVisibility);
+    document.getElementById('reset-folder-filter-btn')?.addEventListener('click', () => {
+      state.folderView.filterType = 'all';
+      renderCurrentView();
+    });
+    document.getElementById('folder-sort-select')?.addEventListener('change', e => {
+      state.folderView.sortBy = e.target.value;
+      renderCurrentView();
+    });
+  }
+
+  function renderFolderCardHtml(folder, isAlbumChild) {
+    const childCount = (folder.children || []).length;
+    const targetUrl = sanitizeUrl(folder.url);
+
+    // 相簿內的子資料夾直接外開 Drive 相簿（AC-3.5）
+    if (isAlbumChild) {
+      return `
+        <a class="folder-card" href="${escapeAttr(targetUrl)}" target="_blank" rel="noopener noreferrer" data-track-id="${escapeAttr(folder.id)}">
+          <span class="folder-icon-wrap" aria-hidden="true">🖼️</span>
+          <div class="folder-card-body">
+            <div class="folder-name">${escapeHtml(folder.name)}</div>
+            <div class="folder-meta-line"><span>開啟雲端相簿 ↗</span></div>
+          </div>
+        </a>
+      `;
+    }
+
+    return `
+      <button type="button" class="folder-card ${folder.isArchive ? 'is-archive' : ''}" data-nav="#drive/${escapeAttr(encodeURIComponent(folder.id))}">
+        <span class="folder-icon-wrap" aria-hidden="true">${folder.isShortcut ? '↪️' : '📂'}</span>
+        <div class="folder-card-body">
+          <div class="folder-name">${escapeHtml(folder.name)}</div>
+          <div class="folder-meta-line">
+            <span>${childCount} 個項目</span>
+            ${folder.isArchive ? `<span class="archive-pill">封存</span>` : ''}
+            ${folder.isShortcut ? `<span class="archive-pill">捷徑</span>` : ''}
+          </div>
+        </div>
+      </button>
+    `;
+  }
+
+  async function loadAndRenderSubDashboard(moduleId) {
+    const mount = document.getElementById('sub-dashboard-mount');
+    if (!mount || !window.PortalDashboard) return;
+
+    const reqId = ++state.activeDashReqId;
+    const retry = () => loadAndRenderSubDashboard(moduleId);
+
+    if (isOffline) {
+      const offlineRes = config.offlineDashboards && config.offlineDashboards[moduleId];
+      if (offlineRes) {
+        window.PortalDashboard.renderSubDashboard(mount, moduleId, offlineRes, { onRetry: retry });
+      } else {
+        window.PortalDashboard.renderError(mount, '離線預覽快照不包含此儀表板資料。', retry);
+      }
+      return;
+    }
+
+    const cacheKey = STORAGE_KEYS.CACHE_DASH_PREFIX + moduleId;
+    const cached = readJsonStorage(cacheKey, null);
+    if (cached && cached.ok) {
+      window.PortalDashboard.renderSubDashboard(mount, moduleId, cached, { onRetry: retry });
+    } else {
+      window.PortalDashboard.renderLoading(mount, moduleId);
+    }
+
+    try {
+      const res = await apiGet('dashboard', { module: moduleId });
+      writeJsonStorage(cacheKey, res);
+      if (reqId !== state.activeDashReqId) return;
+      const liveMount = document.getElementById('sub-dashboard-mount');
+      if (liveMount) {
+        window.PortalDashboard.renderSubDashboard(liveMount, moduleId, res, { onRetry: retry });
+      }
+    } catch (err) {
+      if (reqId !== state.activeDashReqId || err.code === 'UNAUTHORIZED') return;
+      if (!cached) {
+        const liveMount = document.getElementById('sub-dashboard-mount');
+        if (liveMount) {
+          window.PortalDashboard.renderError(liveMount, `無法讀取儀表板資料：${err.message}`, retry);
+        }
+      } else {
+        showToast(`更新儀表板失敗，顯示快取資料：${err.message}`);
+      }
+    }
+  }
+
+  function toggleArchiveVisibility() {
+    state.folderView.showArchive = !state.folderView.showArchive;
+    renderSidebar();
+    renderCurrentView();
+  }
+
+  /* ========================================================================
+     7. 我的常用收藏頁與資源卡片
+     ======================================================================== */
+
+  function renderFavoritesView(container) {
+    const favItems = getFavoriteItems();
+    let html = `
+      <div class="page-header">
+        <div class="page-title-row">
+          <span class="page-icon-large" aria-hidden="true">⭐</span>
+          <h1 class="page-title">我的常用收藏</h1>
+        </div>
+        <p class="page-subtitle">收藏紀錄保存在此裝置瀏覽器中，點擊首頁捷徑可快速開啟。</p>
+      </div>
+    `;
+
+    if (favItems.length === 0) {
+      html += `
+        <div class="empty-state">
+          <div class="empty-state-icon" aria-hidden="true">⭐</div>
+          <h2 class="empty-state-title">尚未收藏任何常用檔案</h2>
+          <p class="empty-state-desc">瀏覽任何分類或首頁檔案時，點擊卡片上的「☆ 收藏」即可釘選至這裡與首頁捷徑列。</p>
+          <button type="button" class="btn-primary" data-nav="#">返回首頁</button>
+        </div>
+      `;
+    } else {
+      html += `<div class="resource-grid">${favItems.map(item => renderResourceCardHtml(item, { showPath: true })).join('')}</div>`;
+    }
+
+    container.innerHTML = html;
+  }
+
+  function renderResourceCardHtml(item, opts) {
+    const isFav = state.favorites.includes(item.id);
+    const showPath = opts && opts.showPath !== false && item.path;
+    const isPinned = Boolean(opts && opts.isPinned);
+    const safeUrl = sanitizeUrl(item.url);
+    const meta = TYPE_META[item.type] || TYPE_META.other;
+
+    return `
+      <article class="resource-card">
+        <div class="resource-main">
+          <div class="resource-badge-row">
+            <span class="type-pill">
+              <span aria-hidden="true">${meta.icon}</span>
+              <span>${escapeHtml(meta.label)}</span>
+              ${item.isShortcut ? '<span>· 捷徑</span>' : ''}
+            </span>
+            ${isPinned ? `<span class="pinned-star">📌 置頂</span>` : ''}
+          </div>
+          <h3 class="resource-title">${escapeHtml(item.name)}</h3>
+          ${showPath ? `<div class="resource-path" title="${escapeAttr(item.path)}">${escapeHtml(item.path)}</div>` : ''}
+          ${item.modifiedTime ? `<div class="resource-time">更新：${escapeHtml(formatRelativeTime(item.modifiedTime))}</div>` : ''}
+        </div>
+        <div class="resource-footer">
+          <div class="action-btn-group">
+            <button type="button" class="card-action-btn ${isFav ? 'is-fav' : ''}" data-fav-id="${escapeAttr(item.id)}" aria-pressed="${isFav}" title="${isFav ? '取消收藏' : '加入收藏'}">
+              ${isFav ? '⭐ 已收藏' : '☆ 收藏'}
+            </button>
+            <button type="button" class="card-action-btn" data-copy-url="${escapeAttr(safeUrl)}" title="複製連結">
+              📋 複製
+            </button>
+          </div>
+          <a href="${escapeAttr(safeUrl)}" target="_blank" rel="noopener noreferrer" class="open-external-btn" data-track-id="${escapeAttr(item.id)}">
+            <span>開啟</span>
+            <span aria-hidden="true">↗</span>
+          </a>
+        </div>
+      </article>
+    `;
+  }
+
+  function getFavoriteItems() {
+    const out = [];
+    const seen = new Set();
+    state.favorites.forEach(id => {
+      if (seen.has(id)) return;
+      const entry = state.nodeIndex.get(id);
+      if (entry && entry.node.type !== 'folder') {
+        seen.add(id);
+        out.push(entry.node);
+        return;
+      }
+      const fallback = (state.bootstrap?.pinned || []).find(p => p.id === id)
+        || (state.bootstrap?.hotItems || []).find(h => h.id === id)
+        || (state.bootstrap?.recentFiles || []).find(r => r.id === id);
+      if (fallback) {
+        seen.add(id);
+        out.push(fallback);
+      }
+    });
+    return out;
+  }
+
+  function toggleFavorite(fileId) {
+    const idx = state.favorites.indexOf(fileId);
+    if (idx === -1) {
+      state.favorites.push(fileId);
+      showToast('已加入我的常用收藏');
+    } else {
+      state.favorites.splice(idx, 1);
+      showToast('已從常用收藏移除');
+    }
+    writeJsonStorage(STORAGE_KEYS.FAVORITES, state.favorites);
+    renderSidebar();
+    renderCurrentView();
+  }
+
+  /* ========================================================================
+     8. 原生 <dialog>：通行碼鎖、全域搜尋、設定
+     ======================================================================== */
+
+  function initDialogs() {
+    const passcodeDialog = document.getElementById('passcode-dialog');
+    const searchDialog = document.getElementById('search-dialog');
+    const settingsDialog = document.getElementById('settings-dialog');
+
+    // 通行碼鎖嚴禁 Esc 繞過
+    passcodeDialog?.addEventListener('cancel', e => {
+      if (!state.token || !state.bootstrap) e.preventDefault();
+    });
+
+    // Safari closedby light-dismiss fallback
+    attachLightDismissFallback(searchDialog);
+    attachLightDismissFallback(settingsDialog);
+
+    document.getElementById('passcode-form')?.addEventListener('submit', e => {
+      e.preventDefault();
+      const val = document.getElementById('passcode-input').value.trim();
+      if (val) verifyAndLogin(val);
+    });
+
+    document.getElementById('search-close-btn')?.addEventListener('click', () => searchDialog?.close());
+    document.getElementById('settings-close-btn')?.addEventListener('click', () => settingsDialog?.close());
+
+    const searchInput = document.getElementById('search-input');
+    searchInput?.addEventListener('input', e => {
+      state.searchState.query = e.target.value;
+      state.searchState.selectedIdx = 0;
+      renderSearchResults();
+    });
+    searchInput?.addEventListener('keydown', e => {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        moveSearchSelection(1);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        moveSearchSelection(-1);
+      } else if (e.key === 'Enter' && state.searchState.results.length > 0) {
+        e.preventDefault();
+        activateSearchResult(state.searchState.selectedIdx);
+      }
+    });
+
+    document.getElementById('search-filter-bar')?.addEventListener('click', e => {
+      const btn = e.target.closest('[data-search-type]');
+      if (!btn) return;
+      state.searchState.type = btn.dataset.searchType;
+      state.searchState.selectedIdx = 0;
+      document.querySelectorAll('#search-filter-bar [data-search-type]').forEach(el => {
+        el.classList.toggle('is-active', el === btn);
+      });
+      renderSearchResults();
+    });
+
+    document.getElementById('settings-sync-btn')?.addEventListener('click', manualSync);
+    document.getElementById('settings-clear-cache-btn')?.addEventListener('click', () => {
+      safeStorageRemove(STORAGE_KEYS.CACHE_BOOTSTRAP);
+      clearDashboardCaches();
+      showToast('已清除本機快取');
+      if (!isOffline && state.token) fetchBootstrap({ notify: true });
+    });
+    document.getElementById('settings-logout-btn')?.addEventListener('click', () => {
+      settingsDialog?.close();
+      safeStorageRemove(STORAGE_KEYS.TOKEN);
+      safeStorageRemove(STORAGE_KEYS.CACHE_BOOTSTRAP);
+      clearDashboardCaches();
+      state.token = '';
+      if (isOffline) {
+        showToast('離線預覽模式無需登出');
+        return;
+      }
+      openPasscodeDialog();
+    });
+
+    document.querySelectorAll('[data-theme-choice]').forEach(btn => {
+      btn.addEventListener('click', () => setColorSchemePreference(btn.dataset.themeChoice));
+    });
+  }
+
+  function attachLightDismissFallback(dialog) {
+    if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return;
+    dialog.addEventListener('click', event => {
+      if (event.target !== dialog) return;
+      const rect = dialog.getBoundingClientRect();
+      const inside =
+        rect.top <= event.clientY &&
+        event.clientY <= rect.top + rect.height &&
+        rect.left <= event.clientX &&
+        event.clientX <= rect.left + rect.width;
+      if (!inside) dialog.close();
+    });
+  }
+
+  function openPasscodeDialog(errorMsg) {
+    const dialog = document.getElementById('passcode-dialog');
+    const errEl = document.getElementById('passcode-error');
+    const input = document.getElementById('passcode-input');
+    if (!dialog) return;
+    if (errorMsg) {
+      errEl.textContent = errorMsg;
+      errEl.hidden = false;
+    } else {
+      errEl.hidden = true;
+    }
+    if (!dialog.open) dialog.showModal();
+    input?.focus();
+  }
+
+  function openSearchDialog() {
+    const dialog = document.getElementById('search-dialog');
+    const input = document.getElementById('search-input');
+    if (!dialog || !state.bootstrap) return;
+    state.searchState.query = '';
+    state.searchState.selectedIdx = 0;
+    if (input) input.value = '';
+    if (!dialog.open) dialog.showModal();
+    renderSearchResults();
+    input?.focus();
+  }
+
+  function openSettingsDialog() {
+    const dialog = document.getElementById('settings-dialog');
+    if (!dialog) return;
+    renderSettingsStatus();
+    syncThemeButtonsUI();
+    if (!dialog.open) dialog.showModal();
+  }
+
+  function renderSettingsStatus() {
+    const statusEl = document.getElementById('settings-connection-status');
+    const pillEl = document.getElementById('settings-connection-pill');
+    const syncEl = document.getElementById('settings-last-synced');
+    const syncBtn = document.getElementById('settings-sync-btn');
+
+    if (isOffline) {
+      if (statusEl) statusEl.textContent = '未設定 GAS API，使用去識別化範例快照';
+      if (pillEl) {
+        pillEl.textContent = '離線預覽';
+        pillEl.className = 'status-pill is-offline';
+      }
+      if (syncEl) syncEl.textContent = '離線快照';
+      if (syncBtn) syncBtn.disabled = true;
+    } else {
+      if (statusEl) statusEl.textContent = '已連線至 GAS Web App（唯讀掃描）';
+      if (pillEl) {
+        pillEl.textContent = '雲端連線';
+        pillEl.className = 'status-pill is-online';
+      }
+      if (syncEl) {
+        syncEl.textContent = state.bootstrap?.lastSyncedAt
+          ? formatDateTime(state.bootstrap.lastSyncedAt)
+          : '尚未同步';
+      }
+      if (syncBtn) syncBtn.disabled = false;
+    }
+  }
+
+  function renderSearchResults() {
+    const list = document.getElementById('search-results-list');
+    if (!list) return;
+
+    const q = state.searchState.query.trim().toLowerCase();
+    const filterType = state.searchState.type;
+
+    const matches = state.allItems.filter(entry => {
+      const node = entry.node;
+      if (filterType !== 'all' && getFilterGroup(node.type) !== filterType) return false;
+      if (!q) return true;
+      return (
+        (node.name || '').toLowerCase().includes(q) ||
+        (node.path || '').toLowerCase().includes(q)
+      );
+    });
+
+    const limited = q ? matches.slice(0, 60) : matches.filter(e => e.node.type !== 'folder').slice(0, 12);
+    state.searchState.results = limited;
+    if (state.searchState.selectedIdx >= limited.length) {
+      state.searchState.selectedIdx = Math.max(0, limited.length - 1);
+    }
+
+    if (limited.length === 0) {
+      list.innerHTML = `<div class="dash-empty">找不到符合「${escapeHtml(state.searchState.query)}」的項目。</div>`;
+      document.getElementById('search-input')?.removeAttribute('aria-activedescendant');
+      return;
+    }
+
+    list.innerHTML = limited.map((entry, idx) => {
+      const n = entry.node;
+      const isSelected = idx === state.searchState.selectedIdx;
+      const actionLabel = n.type === 'folder' && !entry.isAlbumChild ? '瀏覽資料夾 →' : '開啟 ↗';
+      return `
+        <button type="button" id="search-opt-${idx}" role="option" aria-selected="${isSelected}" class="search-result-item ${isSelected ? 'is-selected' : ''}" data-search-idx="${idx}">
+          <span class="search-item-icon" aria-hidden="true">${getTypeIcon(n.type)}</span>
+          <span class="search-item-body">
+            <span class="search-item-path">${escapeHtml(n.path || '根目錄')}</span>
+            <span class="search-item-title">
+              <span class="search-item-title-text">${escapeHtml(n.name)}</span>
+              ${entry.inArchive ? `<span class="archive-pill">封存</span>` : ''}
+            </span>
+          </span>
+          <span class="search-item-action">${actionLabel}</span>
+        </button>
+      `;
+    }).join('');
+    document.getElementById('search-input')?.setAttribute('aria-activedescendant', `search-opt-${state.searchState.selectedIdx}`);
+  }
+
+  function moveSearchSelection(delta) {
+    const len = state.searchState.results.length;
+    if (len === 0) return;
+    state.searchState.selectedIdx = (state.searchState.selectedIdx + delta + len) % len;
+    const list = document.getElementById('search-results-list');
+    if (!list) return;
+    list.querySelectorAll('.search-result-item').forEach((el, idx) => {
+      const selected = idx === state.searchState.selectedIdx;
+      el.classList.toggle('is-selected', selected);
+      el.setAttribute('aria-selected', String(selected));
+      if (selected) {
+        document.getElementById('search-input')?.setAttribute('aria-activedescendant', el.id);
+        el.scrollIntoView({ block: 'nearest' });
+      }
+    });
+  }
+
+  function activateSearchResult(idx) {
+    const entry = state.searchState.results[idx];
+    if (!entry) return;
+    document.getElementById('search-dialog')?.close();
+
+    const n = entry.node;
+    if (n.type === 'folder' && !entry.isAlbumChild) {
+      if (entry.inArchive) state.folderView.showArchive = true;
+      navigateTo(`#drive/${encodeURIComponent(n.id)}`);
+      return;
+    }
+
+    const safeUrl = sanitizeUrl(n.url);
+    if (safeUrl !== '#') {
+      trackFileAccess(n);
+      window.open(safeUrl, '_blank', 'noopener,noreferrer');
+    }
+  }
+
+  /* ========================================================================
+     9. 主題系統（modern-web-guidance：meta color-scheme + system/light/dark）
+     ======================================================================== */
+
+  function initThemeSystem() {
+    applyEffectiveTheme();
+    state.mediaQueryDark.addEventListener('change', () => {
+      applyEffectiveTheme();
+    });
+    window.addEventListener('storage', e => {
+      if (e.key === STORAGE_KEYS.COLOR_SCHEME) {
+        applyEffectiveTheme();
+        syncThemeButtonsUI();
+      }
+    });
+  }
+
+  function getStoredColorScheme() {
+    const v = safeStorageGet(STORAGE_KEYS.COLOR_SCHEME);
+    return (v === 'light' || v === 'dark') ? v : null;
+  }
+
+  function getResolvedTheme() {
+    const stored = getStoredColorScheme();
+    if (stored) return stored;
+    return state.mediaQueryDark.matches ? 'dark' : 'light';
+  }
+
+  function applyEffectiveTheme() {
+    const stored = getStoredColorScheme();
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    if (meta) meta.setAttribute('content', stored || 'light dark');
+    document.documentElement.dataset.theme = stored || (state.mediaQueryDark.matches ? 'dark' : 'light');
+    if (window.PortalDashboard && typeof window.PortalDashboard.refreshChartTheme === 'function') {
+      window.PortalDashboard.refreshChartTheme();
+    }
+  }
+
+  function toggleThemeTwoState() {
+    const currentRendered = getResolvedTheme();
+    const target = currentRendered === 'dark' ? 'light' : 'dark';
+    const systemPref = state.mediaQueryDark.matches ? 'dark' : 'light';
+    if (target === systemPref) {
+      safeStorageRemove(STORAGE_KEYS.COLOR_SCHEME);
+    } else {
+      safeStorageSet(STORAGE_KEYS.COLOR_SCHEME, target);
+    }
+    applyEffectiveTheme();
+    syncThemeButtonsUI();
+  }
+
+  function setColorSchemePreference(choice) {
+    if (choice === 'system') {
+      safeStorageRemove(STORAGE_KEYS.COLOR_SCHEME);
+    } else if (choice === 'light' || choice === 'dark') {
+      safeStorageSet(STORAGE_KEYS.COLOR_SCHEME, choice);
+    }
+    applyEffectiveTheme();
+    syncThemeButtonsUI();
+  }
+
+  function syncThemeButtonsUI() {
+    const current = getStoredColorScheme() || 'system';
+    document.querySelectorAll('[data-theme-choice]').forEach(btn => {
+      btn.classList.toggle('is-active', btn.dataset.themeChoice === current);
+    });
+    const hint = document.getElementById('settings-system-hint');
+    if (hint) {
+      hint.textContent = `目前系統偏好：${state.mediaQueryDark.matches ? '深色' : '淺色'}`;
+    }
+  }
+
+  /* ========================================================================
+     10. 事件委派、跑馬燈、置頂輪播與輔助工具
+     ======================================================================== */
+
+  function bindStaticEvents() {
+    document.getElementById('brand-home-btn')?.addEventListener('click', () => navigateTo('#'));
+    document.getElementById('sidebar-collapse-btn')?.addEventListener('click', toggleSidebar);
+    document.getElementById('topbar-toggle-sidebar')?.addEventListener('click', toggleSidebar);
+    document.getElementById('sidebar-backdrop')?.addEventListener('click', closeMobileSidebar);
+    document.getElementById('topbar-search-btn')?.addEventListener('click', openSearchDialog);
+    document.getElementById('theme-toggle-btn')?.addEventListener('click', toggleThemeTwoState);
+    document.getElementById('topbar-settings-btn')?.addEventListener('click', openSettingsDialog);
+
+    document.getElementById('mobile-nav-home')?.addEventListener('click', () => navigateTo('#'));
+    document.getElementById('mobile-nav-menu')?.addEventListener('click', toggleSidebar);
+    document.getElementById('mobile-nav-fav')?.addEventListener('click', () => navigateTo('#favorites'));
+    document.getElementById('mobile-nav-search')?.addEventListener('click', openSearchDialog);
+
+    // 全域事件委派：導航、收藏、複製、檔案點擊追蹤、資料夾篩選
+    document.addEventListener('click', e => {
+      const navEl = e.target.closest('[data-nav]');
+      if (navEl) {
+        e.preventDefault();
+        navigateTo(navEl.dataset.nav);
+        return;
+      }
+
+      const favBtn = e.target.closest('[data-fav-id]');
+      if (favBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        toggleFavorite(favBtn.dataset.favId);
+        return;
+      }
+
+      const copyBtn = e.target.closest('[data-copy-url]');
+      if (copyBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        copyText(copyBtn.dataset.copyUrl);
+        return;
+      }
+
+      const filterBtn = e.target.closest('[data-folder-filter]');
+      if (filterBtn) {
+        state.folderView.filterType = filterBtn.dataset.folderFilter;
+        renderCurrentView();
+        return;
+      }
+
+      const searchItem = e.target.closest('[data-search-idx]');
+      if (searchItem) {
+        activateSearchResult(Number(searchItem.dataset.searchIdx));
+        return;
+      }
+
+      const trackLink = e.target.closest('a[data-track-id]');
+      if (trackLink) {
+        const id = trackLink.dataset.trackId;
+        const entry = state.nodeIndex.get(id);
+        const item = entry
+          ? entry.node
+          : (state.bootstrap?.hotItems || []).find(h => h.id === id)
+            || (state.bootstrap?.pinned || []).find(p => p.id === id)
+            || (state.bootstrap?.recentFiles || []).find(r => r.id === id);
+        if (item) trackFileAccess(item);
+      }
+    });
+
+    document.addEventListener('keydown', e => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        if (!document.getElementById('passcode-dialog')?.open) {
+          openSearchDialog();
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.key === '\\') {
+        e.preventDefault();
+        toggleSidebar();
+      }
+    });
+
+    window.addEventListener('resize', () => {
+      clearTimeout(state.resizeTimer);
+      state.resizeTimer = setTimeout(initFavoritesMarquee, 120);
+    });
+  }
+
+  function initFavoritesMarquee() {
+    requestAnimationFrame(() => {
+      document.querySelectorAll('.favorite-chip').forEach(chip => {
+        const wrap = chip.querySelector('.fav-text-wrap');
+        const text = chip.querySelector('.fav-text-marquee');
+        if (!wrap || !text) return;
+        const overflow = text.scrollWidth - wrap.clientWidth;
+        if (overflow > 3) {
+          text.style.setProperty('--scroll-dist', `-${overflow + 8}px`);
+          text.classList.add('animate-marquee');
+        } else {
+          text.classList.remove('animate-marquee');
+          text.style.removeProperty('--scroll-dist');
+        }
+      });
+    });
+  }
+
+  function initPinnedCarousel() {
+    const carousel = document.getElementById('pinned-carousel');
+    if (!carousel) return;
+    const prevBtn = document.getElementById('pinned-prev-btn');
+    const nextBtn = document.getElementById('pinned-next-btn');
+
+    const updateBtns = () => {
+      const maxScroll = carousel.scrollWidth - carousel.clientWidth;
+      const controls = carousel.previousElementSibling?.querySelector('.carousel-nav-controls');
+      if (controls) controls.hidden = maxScroll <= 4;
+      if (prevBtn) prevBtn.disabled = carousel.scrollLeft <= 4;
+      if (nextBtn) nextBtn.disabled = maxScroll <= 4 || carousel.scrollLeft >= maxScroll - 4;
+    };
+
+    prevBtn?.addEventListener('click', () => carousel.scrollBy({ left: -312, behavior: 'smooth' }));
+    nextBtn?.addEventListener('click', () => carousel.scrollBy({ left: 312, behavior: 'smooth' }));
+    carousel.addEventListener('scroll', updateBtns, { passive: true });
+    setTimeout(updateBtns, 60);
+
+    let isDown = false;
+    let startX = 0;
+    let startScroll = 0;
+    carousel.addEventListener('mousedown', e => {
+      if (e.target.closest('button, a')) return;
+      isDown = true;
+      carousel.classList.add('is-dragging');
+      startX = e.pageX - carousel.offsetLeft;
+      startScroll = carousel.scrollLeft;
+    });
+    const stopDrag = () => {
+      isDown = false;
+      carousel.classList.remove('is-dragging');
+    };
+    carousel.addEventListener('mouseup', stopDrag);
+    carousel.addEventListener('mouseleave', stopDrag);
+    carousel.addEventListener('mousemove', e => {
+      if (!isDown) return;
+      e.preventDefault();
+      carousel.scrollLeft = startScroll - (e.pageX - carousel.offsetLeft - startX) * 1.4;
+    });
+  }
+
+  function toggleSidebar() {
+    const sidebar = document.getElementById('sidebar');
+    const backdrop = document.getElementById('sidebar-backdrop');
+    if (!sidebar) return;
+    if (window.innerWidth < 768) {
+      const open = sidebar.classList.toggle('open');
+      backdrop?.classList.toggle('is-open', open);
+    } else {
+      sidebar.classList.toggle('collapsed');
+      safeStorageSet(STORAGE_KEYS.SIDEBAR_COLLAPSED, sidebar.classList.contains('collapsed') ? 'true' : 'false');
+    }
+  }
+
+  function closeMobileSidebar() {
+    if (window.innerWidth < 768) {
+      document.getElementById('sidebar')?.classList.remove('open');
+      document.getElementById('sidebar-backdrop')?.classList.remove('is-open');
+    }
+  }
+
+  function restoreSidebarCollapse() {
+    if (window.innerWidth >= 768 && safeStorageGet(STORAGE_KEYS.SIDEBAR_COLLAPSED) === 'true') {
+      document.getElementById('sidebar')?.classList.add('collapsed');
+    }
+  }
+
+  function updateMobileNavState() {
+    const { type } = state.route;
+    document.getElementById('mobile-nav-home')?.classList.toggle('active', type === 'home');
+    document.getElementById('mobile-nav-fav')?.classList.toggle('active', type === 'favorites');
+  }
+
+  function updateOfflineIndicators(offline) {
+    const badge = document.getElementById('offline-badge');
+    if (badge) badge.hidden = !offline;
+  }
+
+  function getDashboardModule(folder) {
+    if (!window.PortalDashboard || typeof window.PortalDashboard.getModuleForFolder !== 'function') return null;
+    return window.PortalDashboard.getModuleForFolder(folder);
+  }
+
+  function destroyChartsSafe() {
+    if (window.PortalDashboard && typeof window.PortalDashboard.destroyCharts === 'function') {
+      window.PortalDashboard.destroyCharts();
+    }
+  }
+
+  function getTypeIcon(type) {
+    return (TYPE_META[type] || TYPE_META.other).icon;
+  }
+
+  function getFilterGroup(type) {
+    return (TYPE_META[type] || TYPE_META.other).group;
+  }
+
+  function sanitizeUrl(raw) {
+    if (!raw || typeof raw !== 'string') return '#';
+    try {
+      const parsed = new URL(raw);
+      return (parsed.protocol === 'https:' || parsed.protocol === 'http:') ? parsed.href : '#';
+    } catch (e) {
+      return '#';
+    }
+  }
+
+  function copyText(text) {
+    if (!text || text === '#') return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(
+        () => showToast('已複製連結，可貼給同工分享'),
+        () => showToast('無法複製連結，請手動複製')
+      );
+    } else {
+      const input = document.createElement('input');
+      input.value = text;
+      document.body.appendChild(input);
+      input.select();
+      document.execCommand('copy');
+      document.body.removeChild(input);
+      showToast('已複製連結，可貼給同工分享');
+    }
+  }
+
+  function bindViewTabsKeyboard(container) {
+    const tablist = container.querySelector('.view-tabs');
+    if (!tablist) return;
+    tablist.addEventListener('keydown', e => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
+      if (tabs.length < 2) return;
+      e.preventDefault();
+      const idx = tabs.indexOf(document.activeElement);
+      const next = e.key === 'ArrowRight'
+        ? tabs[(idx + 1) % tabs.length]
+        : tabs[(idx - 1 + tabs.length) % tabs.length];
+      if (next && next.id) {
+        const targetId = next.id;
+        navigateTo(next.dataset.nav);
+        requestAnimationFrame(() => document.getElementById(targetId)?.focus());
+      }
+    });
+  }
+
+  function showToast(message) {
+    const container = document.getElementById('toast-container');
+    if (!container) return;
+    while (container.children.length >= 2) {
+      container.firstElementChild.remove();
+    }
+    const toast = document.createElement('div');
+    toast.className = 'toast';
+    toast.textContent = message;
+    container.appendChild(toast);
+    setTimeout(() => {
+      toast.style.opacity = '0';
+      toast.style.transition = 'opacity 0.18s';
+      setTimeout(() => toast.remove(), 200);
+    }, 2800);
+  }
+
+  function formatRelativeTime(iso) {
+    if (!iso) return '';
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return '';
+    const now = Date.now();
+    const diffMs = now - date.getTime();
+    const diffMin = Math.floor(diffMs / 60000);
+    const diffHours = Math.floor(diffMs / 3600000);
+    const diffDays = Math.floor(diffMs / 86400000);
+    if (diffMin < 1) return '剛剛';
+    if (diffMin < 60) return `${diffMin} 分鐘前`;
+    if (diffHours < 24) return '今天';
+    if (diffDays === 1) return '昨天';
+    if (diffDays < 30) return `${diffDays} 天前`;
+    return `${date.getFullYear()}/${String(date.getMonth() + 1).padStart(2, '0')}/${String(date.getDate()).padStart(2, '0')}`;
+  }
+
+  function formatDateTime(iso) {
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return String(iso || '');
+    return `${date.getFullYear()}/${String(date.getMonth() + 1).padStart(2, '0')}/${String(date.getDate()).padStart(2, '0')} ${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+  }
+
+  function escapeHtml(str) {
+    if (str === null || str === undefined) return '';
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function escapeAttr(str) {
+    return escapeHtml(str);
+  }
+
+  function safeStorageGet(key) {
+    try { return localStorage.getItem(key); } catch (e) { return null; }
+  }
+  function safeStorageSet(key, val) {
+    try { localStorage.setItem(key, val); } catch (e) { /* ignore */ }
+  }
+  function safeStorageRemove(key) {
+    try { localStorage.removeItem(key); } catch (e) { /* ignore */ }
+  }
+  function readJsonStorage(key, fallback) {
+    const raw = safeStorageGet(key);
+    if (!raw) return fallback;
+    try { return JSON.parse(raw); } catch (e) { return fallback; }
+  }
+  function writeJsonStorage(key, val) {
+    try { safeStorageSet(key, JSON.stringify(val)); } catch (e) { /* ignore */ }
+  }
+})();
