@@ -16,7 +16,7 @@
       shortLabel: '行事曆',
       folderName: null,
       folderId: null,
-      description: '每週固定服事時段、未來 30 天重點倒數與整學期週次時間軸'
+      description: '原表七日週次行事曆、每週固定服事與學校重要日程'
     },
     'church-life': {
       id: 'church-life',
@@ -72,13 +72,36 @@
     community: '社區排'
   };
 
-  const EVENT_CATEGORY_LABELS = {
-    conference: '特會',
-    meeting: '聚會',
-    campus: '校園',
-    holiday: '假期',
-    other: '其他'
+  const CALENDAR_DAY_LABELS = ['日', '一', '二', '三', '四', '五', '六'];
+
+  const CALENDAR_DEFAULT_LEGEND = {
+    staff: [
+      { label: '得少', tone: 'derong' },
+      { label: '特會、訓練', tone: 'conference' },
+      { label: '成全聚會', tone: 'perfecting' },
+      { label: '福音', tone: 'gospel' },
+      { label: '召會行動', tone: 'church' },
+      { label: '家長服事者相調', tone: 'parents' }
+    ],
+    youth: [
+      { label: '得少', tone: 'derong' },
+      { label: '特會、訓練', tone: 'conference' },
+      { label: '成全聚會', tone: 'perfecting' },
+      { label: '福音', tone: 'gospel' }
+    ]
   };
+
+  function classifyCalendarTone(title) {
+    const t = String(title || '');
+    if (/得榮|得少|生命成長園/.test(t)) return 'derong';
+    if (/召會|同工訓練|國際華語/.test(t)) return 'church';
+    if (/家長|服事團/.test(t)) return 'parents';
+    if (/成全聚會|外出相調成全/.test(t)) return 'perfecting';
+    if (/福音/.test(t)) return 'gospel';
+    if (/PSRP|錄影訓練/.test(t)) return 'training';
+    if (/特會|訓練|新生命之旅|海外相調/.test(t)) return 'conference';
+    return 'neutral';
+  }
 
   const HTML_ESCAPE_MAP = {
     '&': '&amp;',
@@ -146,153 +169,147 @@
     return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
   }
 
-  function getTodayLocalStr() {
-    const now = new Date();
-    const y = now.getFullYear();
-    const m = String(now.getMonth() + 1).padStart(2, '0');
-    const d = String(now.getDate()).padStart(2, '0');
+  function formatLocalDateStr(dateObj) {
+    const y = dateObj.getFullYear();
+    const m = String(dateObj.getMonth() + 1).padStart(2, '0');
+    const d = String(dateObj.getDate()).padStart(2, '0');
     return `${y}-${m}-${d}`;
   }
 
-  function diffDays(fromDateStr, toDateStr) {
-    const a = parseLocalDate(fromDateStr);
-    const b = parseLocalDate(toDateStr);
-    if (!a || !b) return null;
-    return Math.round((b.getTime() - a.getTime()) / 86400000);
+  function getTodayLocalStr() {
+    return formatLocalDateStr(new Date());
   }
 
-  function formatDateRange(startDate, endDate) {
-    const s = parseLocalDate(startDate);
-    if (!s) return escapeHtml(startDate || '');
-    const sm = s.getMonth() + 1;
-    const sd = s.getDate();
-    if (!endDate || endDate === startDate) return `${sm}/${sd}`;
-    const e = parseLocalDate(endDate);
-    if (!e) return `${sm}/${sd}`;
-    const em = e.getMonth() + 1;
-    const ed = e.getDate();
-    return sm === em ? `${sm}/${sd}–${ed}` : `${sm}/${sd}–${em}/${ed}`;
+  function buildWeeklySlotsFromRoutine(routineList) {
+    const slots = {};
+    if (!Array.isArray(routineList)) return slots;
+    routineList.forEach((item) => {
+      const d = String(item.day || '');
+      const text = [item.time, item.title].filter(Boolean).join(' ').trim();
+      if (!text) return;
+      const targets = [];
+      if (/主日|週日|星期日/.test(d)) targets.push(0);
+      else if (/週一|星期一/.test(d)) targets.push(1);
+      else if (/週二|星期二/.test(d)) targets.push(2);
+      else if (/週三.*五/.test(d)) targets.push(3, 4, 5);
+      else if (/週三|星期三/.test(d)) targets.push(3);
+      else if (/週四|星期四/.test(d)) targets.push(4);
+      else if (/週五|星期五/.test(d)) targets.push(5);
+      else if (/週六|星期六/.test(d)) targets.push(6);
+      else if (/平日/.test(d)) targets.push(1, 2, 3, 4, 5);
+      targets.forEach((idx) => {
+        if (!slots[idx]) slots[idx] = [];
+        slots[idx].push(text);
+      });
+    });
+    return slots;
   }
 
-  /* ---------- 行事曆純計算 ---------- */
-  function computeCalendarView(data, filters, todayStr) {
-    const today = todayStr || getTodayLocalStr();
-    const todayDate = parseLocalDate(today);
-    const audience = (filters && filters.audience) || 'staff';
-    const monthFilter = filters && filters.month ? Number(filters.month) : 0;
-    const keyword = String((filters && filters.keyword) || '').trim().toLowerCase();
+  /* ---------- 行事曆週次網格純計算（優先使用後端原表 grid，否則由 events 降級建表） ---------- */
+  function resolveCalendarGrid(data, audience) {
+    const aud = audience === 'youth' ? 'youth' : 'staff';
+    const nativeGrid = data && data.grid && data.grid[aud];
+    if (nativeGrid && Array.isArray(nativeGrid.weeks) && nativeGrid.weeks.length > 0) {
+      return {
+        weeklySlots: nativeGrid.weeklySlots || {},
+        legend: Array.isArray(nativeGrid.legend) && nativeGrid.legend.length > 0
+          ? nativeGrid.legend
+          : CALENDAR_DEFAULT_LEGEND[aud],
+        weeks: nativeGrid.weeks
+      };
+    }
 
+    // 舊版 GAS 快取或離線快照降級：由 flat events 自動建立七日週次網格
     const allEvents = Array.isArray(data && data.events) ? data.events : [];
-    const audienceEvents = allEvents.filter((ev) => (
-      ev.audience === 'both' || ev.audience === audience
-    ));
+    const filtered = allEvents
+      .filter((ev) => ev.audience === 'both' || ev.audience === aud)
+      .map((ev) => {
+        const s = parseLocalDate(ev.startDate);
+        const e = parseLocalDate(ev.endDate || ev.startDate);
+        return s && e ? { ...ev, _s: s, _e: e >= s ? e : s } : null;
+      })
+      .filter(Boolean)
+      .sort((a, b) => a._s - b._s || a.title.localeCompare(b.title, 'zh-Hant'));
 
-    // 本週範圍（週日～週六）
-    const weekStart = new Date(todayDate.getTime());
-    weekStart.setDate(todayDate.getDate() - todayDate.getDay());
-    const weekEnd = new Date(weekStart.getTime());
-    weekEnd.setDate(weekStart.getDate() + 6);
+    const weeklySlots = aud === 'staff' ? buildWeeklySlotsFromRoutine(data && data.weeklyRoutine) : {};
+    if (!filtered.length) {
+      return { weeklySlots, legend: CALENDAR_DEFAULT_LEGEND[aud], weeks: [] };
+    }
 
-    const limit30 = new Date(todayDate.getTime());
-    limit30.setDate(todayDate.getDate() + 30);
+    const minDate = filtered[0]._s;
+    const maxDate = filtered.reduce((acc, ev) => (ev._e > acc ? ev._e : acc), filtered[0]._e);
+    const startSun = new Date(minDate.getFullYear(), minDate.getMonth(), minDate.getDate() - minDate.getDay());
+    const endSat = new Date(maxDate.getFullYear(), maxDate.getMonth(), maxDate.getDate() + (6 - maxDate.getDay()));
 
-    let thisWeekCount = 0;
-    let nextConferenceDays = null;
-    const upcomingEvents = [];
-
-    for (let i = 0; i < audienceEvents.length; i += 1) {
-      const ev = audienceEvents[i];
-      const s = parseLocalDate(ev.startDate);
-      const e = parseLocalDate(ev.endDate || ev.startDate);
-      if (!s || !e) continue;
-
-      if (s <= weekEnd && e >= weekStart) {
-        thisWeekCount += 1;
-      }
-
-      if (s <= limit30 && e >= todayDate) {
-        const dFromStart = diffDays(today, ev.startDate);
-        upcomingEvents.push({
-          ...ev,
-          isSpan: Boolean(ev.endDate && ev.endDate > ev.startDate),
-          daysUntil: dFromStart <= 0 ? 0 : dFromStart,
-          ongoing: dFromStart < 0
+    const weeks = [];
+    let nextWeekNum = null;
+    for (let cursor = new Date(startSun.getTime()); cursor <= endSat && weeks.length < 60; cursor.setDate(cursor.getDate() + 7)) {
+      const weekStart = new Date(cursor.getTime());
+      const weekEnd = new Date(cursor.getFullYear(), cursor.getMonth(), cursor.getDate() + 6);
+      const days = [];
+      for (let d = 0; d < 7; d += 1) {
+        const dt = new Date(weekStart.getFullYear(), weekStart.getMonth(), weekStart.getDate() + d);
+        days.push({
+          date: formatLocalDateStr(dt),
+          label: `${dt.getMonth() + 1}/${dt.getDate()}`,
+          holiday: false
         });
       }
 
-      if (ev.category === 'conference') {
-        const d = diffDays(today, ev.startDate);
-        if (d !== null && d >= 0 && (nextConferenceDays === null || d < nextConferenceDays)) {
-          nextConferenceDays = d;
+      const weekEvents = filtered.filter((ev) => ev._s <= weekEnd && ev._e >= weekStart);
+      let weekNum = '';
+      const labelEv = weekEvents.find((ev) => ev.weekLabel && ev._s >= weekStart);
+      if (labelEv) {
+        const m = /開學第(\d+)週/.exec(labelEv.weekLabel);
+        if (m) {
+          weekNum = m[1];
+          nextWeekNum = Number(m[1]) + 1;
+        } else {
+          weekNum = labelEv.weekLabel;
         }
+      } else if (nextWeekNum !== null) {
+        weekNum = String(nextWeekNum);
+        nextWeekNum += 1;
       }
-    }
 
-    upcomingEvents.sort((a, b) => a.startDate.localeCompare(b.startDate));
+      const lanes = [];
+      const laneMasks = [];
+      weekEvents.forEach((ev) => {
+        const segStart = ev._s > weekStart ? ev._s : weekStart;
+        const segEnd = ev._e < weekEnd ? ev._e : weekEnd;
+        const col = Math.round((segStart.getTime() - weekStart.getTime()) / 86400000);
+        const endCol = Math.round((segEnd.getTime() - weekStart.getTime()) / 86400000);
+        const span = Math.max(1, Math.min(7 - col, endCol - col + 1));
 
-    function getEventMonths(ev) {
-      const s = parseLocalDate(ev.startDate);
-      const e = parseLocalDate(ev.endDate || ev.startDate);
-      if (!s || !e || e < s) {
-        const m = Number(ev.month);
-        return m >= 1 && m <= 12 ? [m] : [];
-      }
-      const months = [];
-      const cursor = new Date(s.getFullYear(), s.getMonth(), 1);
-      const endMonth = new Date(e.getFullYear(), e.getMonth(), 1);
-      while (cursor <= endMonth && months.length < 12) {
-        months.push(cursor.getMonth() + 1);
-        cursor.setMonth(cursor.getMonth() + 1);
-      }
-      return months;
-    }
-
-    const filteredEvents = audienceEvents.filter((ev) => {
-      if (monthFilter > 0 && !getEventMonths(ev).includes(monthFilter)) return false;
-      if (keyword) {
-        const hay = `${ev.title} ${ev.location} ${ev.note} ${ev.weekLabel}`.toLowerCase();
-        if (!hay.includes(keyword)) return false;
-      }
-      return true;
-    }).sort((a, b) => a.startDate.localeCompare(b.startDate));
-
-    // 依月份 → 週次分組
-    const monthMap = new Map();
-    const availableMonths = new Set();
-    for (let i = 0; i < audienceEvents.length; i += 1) {
-      getEventMonths(audienceEvents[i]).forEach((m) => availableMonths.add(m));
-    }
-
-    for (let i = 0; i < filteredEvents.length; i += 1) {
-      const ev = filteredEvents[i];
-      const m = monthFilter > 0 ? monthFilter : (Number(ev.month) || getEventMonths(ev)[0] || 0);
-      if (!monthMap.has(m)) monthMap.set(m, new Map());
-      const weekMap = monthMap.get(m);
-      const wl = ev.weekLabel || '未標註週次';
-      if (!weekMap.has(wl)) weekMap.set(wl, []);
-      weekMap.get(wl).push({
-        ...ev,
-        isSpan: Boolean(ev.endDate && ev.endDate > ev.startDate)
+        let placed = -1;
+        for (let li = 0; li < lanes.length; li += 1) {
+          let free = true;
+          for (let c = col; c < col + span; c += 1) {
+            if (laneMasks[li][c]) { free = false; break; }
+          }
+          if (free) { placed = li; break; }
+        }
+        if (placed === -1) {
+          placed = lanes.length;
+          lanes.push([]);
+          laneMasks.push(new Array(7).fill(false));
+        }
+        for (let c = col; c < col + span; c += 1) laneMasks[placed][c] = true;
+        lanes[placed].push({
+          col,
+          span,
+          text: ev.title,
+          tone: classifyCalendarTone(ev.title)
+        });
       });
-    }
 
-    const monthGroups = [];
-    Array.from(monthMap.keys()).sort((a, b) => a - b).forEach((m) => {
-      const weeks = [];
-      monthMap.get(m).forEach((events, weekLabel) => {
-        weeks.push({ weekLabel, events });
-      });
-      monthGroups.push({ month: m, weeks });
-    });
+      weeks.push({ weekNum, days, lanes, schoolNote: '' });
+    }
 
     return {
-      thisWeekCount,
-      upcomingCount30d: upcomingEvents.length,
-      nextConferenceDays,
-      upcomingEvents,
-      availableMonths: Array.from(availableMonths).sort((a, b) => a - b),
-      monthGroups,
-      filteredCount: filteredEvents.length
+      weeklySlots,
+      legend: CALENDAR_DEFAULT_LEGEND[aud],
+      weeks
     };
   }
 
@@ -727,92 +744,168 @@
   }
 
   /* ==========================================================================
-     5. 子儀表板 1：行事曆（首頁摘要 + 完整時間軸）
+     5. 子儀表板 1：行事曆（忠實呈現原始七日週次網格表格並微調質感）
      ========================================================================== */
-  function renderWeeklyRoutineList(weeklyRoutine) {
-    if (!Array.isArray(weeklyRoutine) || weeklyRoutine.length === 0) {
-      return renderEmpty('尚未設定每週固定行程');
-    }
+  function escapeMultiline(text) {
+    return escapeHtml(text).replace(/\r?\n/g, '<br>');
+  }
+
+  function renderCalendarLegend(legend, hasHolidays) {
+    const items = Array.isArray(legend) ? legend : [];
+    if (!items.length && !hasHolidays) return '';
     return `
-      <ul class="cal-weekly-list">
-        ${weeklyRoutine.map((item) => `
-          <li class="cal-weekly-item">
-            <span class="cal-weekly-day">${escapeHtml(item.day)}</span>
-            <div class="cal-event-body">
-              <div class="cal-event-title">${escapeHtml(item.title)}</div>
-              <div class="cal-event-meta">${escapeHtml(item.time)}${item.note ? ` ・ ${escapeHtml(item.note)}` : ''}</div>
-            </div>
-          </li>
+      <div class="cal-legend" aria-label="色塊圖例">
+        ${items.map((it) => `
+          <span class="cal-legend-item">
+            <span class="cal-legend-swatch cal-tone--${escapeHtml(it.tone || 'neutral')}" aria-hidden="true"></span>
+            <span>${escapeHtml(it.label)}</span>
+          </span>
         `).join('')}
-      </ul>
+        ${hasHolidays ? `
+          <span class="cal-legend-item">
+            <span class="cal-legend-swatch cal-swatch--holiday" aria-hidden="true"></span>
+            <span>連假／假日</span>
+          </span>
+        ` : ''}
+      </div>
     `;
   }
 
-  function renderUpcomingList(upcomingEvents) {
-    if (!upcomingEvents.length) {
-      return renderEmpty('未來 30 天暫無排定活動');
+  function renderCalendarSheetTable(grid, termLabel, todayStr) {
+    const weeks = Array.isArray(grid && grid.weeks) ? grid.weeks : [];
+    if (!weeks.length) {
+      return renderEmpty('尚未載入行事曆資料');
     }
-    return `
-      <ul class="cal-upcoming-list">
-        ${upcomingEvents.map((ev) => {
-          const badgeText = ev.ongoing ? '進行中' : (ev.daysUntil === 0 ? '今天' : `${ev.daysUntil} 天後`);
-          const soon = ev.ongoing || ev.daysUntil <= 7;
-          const catLabel = EVENT_CATEGORY_LABELS[ev.category] || ev.category;
+
+    const slots = (grid && grid.weeklySlots) || {};
+    const hasRoutine = CALENDAR_DAY_LABELS.some((_, idx) => Array.isArray(slots[idx]) && slots[idx].length > 0);
+    const hasSchool = weeks.some((wk) => Boolean(wk.schoolNote && String(wk.schoolNote).trim()));
+    const today = todayStr || getTodayLocalStr();
+
+    const colgroupHtml = `
+      <colgroup>
+        <col class="cal-col-w-week">
+        ${CALENDAR_DAY_LABELS.map(() => '<col class="cal-col-w-day">').join('')}
+        ${hasSchool ? '<col class="cal-col-w-school">' : ''}
+      </colgroup>
+    `;
+
+    const routineRowHtml = hasRoutine ? `
+      <tr class="cal-row-routine">
+        <th scope="row" class="cal-col-week-head cal-routine-head">每週<br>固定</th>
+        ${CALENDAR_DAY_LABELS.map((_, idx) => {
+          const items = Array.isArray(slots[idx]) ? slots[idx] : [];
           return `
-            <li class="cal-upcoming-item">
-              <span class="cal-countdown dash-num${soon ? ' cal-countdown--soon' : ''}">${escapeHtml(badgeText)}</span>
-              <div class="cal-event-body">
-                <div class="cal-event-title">
-                  ${escapeHtml(ev.title)}
-                  ${ev.isSpan ? '<span class="cal-event-tag is-span">跨日</span>' : ''}
-                  ${ev.audience === 'staff' ? '<span class="cal-event-tag">服事者</span>' : ''}
-                  ${ev.audience === 'youth' ? '<span class="cal-event-tag">青少年</span>' : ''}
-                </div>
-                <div class="cal-event-meta">
-                  <span class="dash-num">${escapeHtml(formatDateRange(ev.startDate, ev.endDate))}</span>
-                  ・ ${escapeHtml(catLabel)}
-                  ${ev.location ? ` ・ ${escapeHtml(ev.location)}` : ''}
-                </div>
-              </div>
-            </li>
+            <td class="cal-routine-cell${idx === 0 || idx === 6 ? ' is-weekend' : ''}">
+              ${items.map((txt) => `<div class="cal-routine-item">${escapeHtml(txt)}</div>`).join('')}
+            </td>
           `;
         }).join('')}
-      </ul>
-    `;
-  }
+        ${hasSchool ? '<th scope="col" rowspan="2" class="cal-col-school-head">學校行事曆</th>' : ''}
+      </tr>
+    ` : '';
 
-  function renderTimelineGroups(monthGroups) {
-    if (!monthGroups.length) {
-      return renderEmpty('沒有符合篩選條件的活動', '請切換月份、版本或清除關鍵字。');
-    }
-    return `
-      <div class="cal-timeline">
-        ${monthGroups.map((mg) => `
-          <section class="cal-month-group">
-            <h4 class="cal-month-heading">${mg.month > 0 ? `${mg.month} 月` : '其他'}</h4>
-            ${mg.weeks.map((wk) => `
-              <div class="cal-week-row">
-                <div class="cal-week-label">${escapeHtml(wk.weekLabel)}</div>
-                <ul class="cal-event-list">
-                  ${wk.events.map((ev) => `
-                    <li class="cal-event-item">
-                      <span class="cal-event-date dash-num">${escapeHtml(formatDateRange(ev.startDate, ev.endDate))}</span>
-                      <div class="cal-event-body">
-                        <div class="cal-event-title">
-                          ${escapeHtml(ev.title)}
-                          ${ev.isSpan ? '<span class="cal-event-tag is-span">跨日</span>' : ''}
-                          ${ev.audience === 'staff' ? '<span class="cal-event-tag">服事者</span>' : ''}
-                          ${ev.audience === 'youth' ? '<span class="cal-event-tag">青少年</span>' : ''}
-                        </div>
-                        ${(ev.location || ev.note) ? `<div class="cal-event-meta">${escapeHtml([ev.location, ev.note].filter(Boolean).join(' ・ '))}</div>` : ''}
-                      </div>
-                    </li>
-                  `).join('')}
-                </ul>
-              </div>
-            `).join('')}
-          </section>
+    const weekdayRowHtml = `
+      <tr class="cal-row-weekdays">
+        <th scope="col" class="cal-col-week-head">開學<br>週次</th>
+        ${CALENDAR_DAY_LABELS.map((lbl, idx) => `
+          <th scope="col" class="cal-day-head${idx === 0 || idx === 6 ? ' is-weekend' : ''}">${lbl}</th>
         `).join('')}
+        ${!hasRoutine && hasSchool ? '<th scope="col" class="cal-col-school-head">學校行事曆</th>' : ''}
+      </tr>
+    `;
+
+    const bodyRowsHtml = weeks.map((wk) => {
+      const days = Array.isArray(wk.days) ? wk.days : [];
+      const lanes = Array.isArray(wk.lanes) ? wk.lanes : [];
+      const laneCount = Math.max(1, lanes.length);
+      const rowCount = 1 + laneCount;
+      const isCurrentWeek = days.some((d) => d && d.date === today);
+
+      const weekRowHtml = `
+        <tr class="cal-row-dates${isCurrentWeek ? ' is-current-week' : ''}">
+          <th scope="rowgroup" rowspan="${rowCount}" class="cal-col-week dash-num${isCurrentWeek ? ' is-current-week' : ''}">${escapeHtml(wk.weekNum || '')}</th>
+          ${CALENDAR_DAY_LABELS.map((_, idx) => {
+            const d = days[idx] || {};
+            const isToday = Boolean(d.date && d.date === today);
+            const isMonthStart = Boolean(d.date && d.date.endsWith('-01'));
+            const cls = [
+              'cal-date-cell',
+              'dash-num',
+              idx === 0 || idx === 6 ? 'is-weekend' : '',
+              d.holiday ? 'is-holiday' : '',
+              isMonthStart ? 'is-month-start' : '',
+              isToday ? 'is-today' : ''
+            ].filter(Boolean).join(' ');
+            const labelHtml = isToday
+              ? `<span class="cal-today-badge">${escapeHtml(d.label || '')}</span>`
+              : escapeHtml(d.label || '');
+            return `<td class="${cls}">${labelHtml}</td>`;
+          }).join('')}
+          ${hasSchool ? `<td rowspan="${rowCount}" class="cal-col-school">${wk.schoolNote ? escapeMultiline(wk.schoolNote) : ''}</td>` : ''}
+        </tr>
+      `;
+
+      // 以佔位矩陣正確處理同行 colspan 與跨列 rowSpan
+      const occupied = Array.from({ length: laneCount }, () => new Array(7).fill(false));
+      const eventRows = [];
+
+      for (let li = 0; li < laneCount; li += 1) {
+        const lane = Array.isArray(lanes[li]) ? lanes[li] : [];
+        const byCol = new Array(7).fill(null);
+        lane.forEach((ev) => {
+          const c = Number(ev.col);
+          if (c >= 0 && c < 7 && !byCol[c]) byCol[c] = ev;
+        });
+
+        const isLastLane = li === laneCount - 1;
+        const cells = [];
+        for (let c = 0; c < 7; c += 1) {
+          if (occupied[li][c]) continue;
+          const ev = byCol[c];
+          if (ev) {
+            const span = Math.max(1, Math.min(7 - c, Number(ev.span) || 1));
+            const rSpan = Math.max(1, Math.min(laneCount - li, Number(ev.rowSpan) || 1));
+            for (let lr = li; lr < li + rSpan; lr += 1) {
+              for (let cc = c; cc < c + span; cc += 1) occupied[lr][cc] = true;
+            }
+            const reachesEnd = (li + rSpan) === laneCount;
+            const tone = escapeHtml(ev.tone || 'neutral');
+            const textStr = String(ev.text || '');
+            const cellCls = [
+              'cal-event-cell',
+              `cal-tone--${tone}`,
+              !textStr ? 'is-continuation' : '',
+              reachesEnd ? 'is-week-end' : ''
+            ].filter(Boolean).join(' ');
+            const attrs = [
+              span > 1 ? `colspan="${span}"` : '',
+              rSpan > 1 ? `rowspan="${rSpan}"` : '',
+              textStr ? `title="${escapeHtml(textStr.replace(/\r?\n/g, ' '))}"` : ''
+            ].filter(Boolean).join(' ');
+            cells.push(`<td ${attrs} class="${cellCls}">${textStr ? `<div class="cal-event-text">${escapeMultiline(textStr)}</div>` : ''}</td>`);
+          } else {
+            cells.push(`<td class="cal-empty-cell${isLastLane ? ' is-week-end' : ''}"></td>`);
+          }
+        }
+        eventRows.push(`<tr class="cal-row-events${isCurrentWeek ? ' is-current-week' : ''}${isLastLane ? ' is-week-end' : ''}">${cells.join('')}</tr>`);
+      }
+
+      return weekRowHtml + eventRows.join('');
+    }).join('');
+
+    return `
+      <div class="cal-sheet-wrap" role="region" tabindex="0" aria-label="${escapeHtml(termLabel)}七日週次行事曆表格">
+        <table class="cal-sheet-table">
+          ${colgroupHtml}
+          <thead>
+            ${routineRowHtml}
+            ${weekdayRowHtml}
+          </thead>
+          <tbody>
+            ${bodyRowsHtml}
+          </tbody>
+        </table>
       </div>
     `;
   }
@@ -821,68 +914,42 @@
     const opts = config || {};
     const state = {
       audience: 'staff',
-      month: 0,
-      keyword: '',
       expanded: Boolean(opts.startExpanded)
     };
 
     function paint() {
       const data = (response && response.data) || {};
-      const view = computeCalendarView(data, state);
+      const todayStr = opts.todayStr || getTodayLocalStr();
+      const grid = resolveCalendarGrid(data, state.audience);
       const termLabel = data.term ? `${data.term} 行事曆` : DASHBOARD_MODULES.calendar.label;
-      const confValue = view.nextConferenceDays === null ? '—' : (view.nextConferenceDays === 0 ? '今天' : `${view.nextConferenceDays} 天`);
+      const updated = formatUpdatedAt(response && response.updatedAt);
+      const hasHolidays = grid.weeks.some((wk) => (wk.days || []).some((d) => d && d.holiday));
+      const hasToday = grid.weeks.some((wk) => (wk.days || []).some((d) => d && d.date === todayStr));
 
-      const summaryHtml = `
-        <div class="dash-kpi-grid">
-          ${renderKpiCard('本週活動數', String(view.thisWeekCount), state.audience === 'staff' ? '服事者完整版' : '青少年版')}
-          ${renderKpiCard('未來 30 天活動', String(view.upcomingCount30d), '含進行中之跨日活動')}
-          ${renderKpiCard('距最近特會', confValue, view.nextConferenceDays === null ? '近期無排定特會' : '倒數天數')}
-        </div>
-        <div class="cal-summary-grid">
-          <div class="cal-panel">
-            <h3 class="cal-panel-title">每週固定服事與追求</h3>
-            ${renderWeeklyRoutineList(data.weeklyRoutine)}
+      const toolbarHtml = `
+        <div class="cal-toolbar">
+          <div class="cal-toolbar-left">
+            <div class="dash-segmented" role="group" aria-label="行事曆版本切換">
+              <button type="button" class="dash-seg-btn${state.audience === 'staff' ? ' is-active' : ''}" data-cal-audience="staff" aria-pressed="${state.audience === 'staff'}">服事者完整版</button>
+              <button type="button" class="dash-seg-btn${state.audience === 'youth' ? ' is-active' : ''}" data-cal-audience="youth" aria-pressed="${state.audience === 'youth'}">青少年版</button>
+            </div>
+            ${renderCalendarLegend(grid.legend, hasHolidays)}
           </div>
-          <div class="cal-panel">
-            <h3 class="cal-panel-title">未來 30 天重點活動倒數</h3>
-            ${renderUpcomingList(view.upcomingEvents)}
+          <div class="cal-toolbar-actions">
+            ${hasToday ? '<button type="button" class="dash-toggle-btn" data-cal-jump-today>移至本週</button>' : ''}
+            ${!opts.startExpanded ? `
+              <button type="button" class="dash-toggle-btn" data-cal-expand aria-expanded="${state.expanded}">
+                ${state.expanded ? '收合捲動檢視' : '展開全表'}
+              </button>
+            ` : ''}
           </div>
         </div>
+        <p class="cal-scroll-hint">左右滑動檢視完整七日行事曆</p>
       `;
 
-      const controlsHtml = `
-        <div class="dash-toolbar">
-          <div class="dash-segmented" role="group" aria-label="行事曆版本切換">
-            <button type="button" class="dash-seg-btn${state.audience === 'staff' ? ' is-active' : ''}" data-cal-audience="staff" aria-pressed="${state.audience === 'staff'}">服事者完整版</button>
-            <button type="button" class="dash-seg-btn${state.audience === 'youth' ? ' is-active' : ''}" data-cal-audience="youth" aria-pressed="${state.audience === 'youth'}">青少年版</button>
-          </div>
-          ${state.expanded ? `
-            <div class="dash-filter-group">
-              <label class="dash-filter-label" for="cal-month-select">月份</label>
-              <select id="cal-month-select" class="dash-select" data-cal-month>
-                <option value="0"${state.month === 0 ? ' selected' : ''}>全部月份</option>
-                ${view.availableMonths.map((m) => `<option value="${m}"${state.month === m ? ' selected' : ''}>${m} 月</option>`).join('')}
-              </select>
-            </div>
-            <div class="dash-filter-group">
-              <label class="dash-filter-label" for="cal-keyword-input">關鍵字</label>
-              <input id="cal-keyword-input" class="dash-input" type="search" placeholder="搜尋活動、地點或週次" value="${escapeHtml(state.keyword)}" data-cal-keyword>
-            </div>
-          ` : ''}
-          ${!opts.startExpanded ? `
-            <button type="button" class="dash-toggle-btn" data-cal-expand aria-expanded="${state.expanded}">
-              ${state.expanded ? '收合整學期時間軸' : '展開整學期時間軸'}
-            </button>
-          ` : ''}
-        </div>
-      `;
-
-      const timelineHtml = state.expanded
-        ? `<div class="dash-card"><div class="dash-card-head"><h3 class="dash-card-title">${escapeHtml(termLabel)}時間軸</h3><span class="dash-card-sub dash-num">共 ${view.filteredCount} 項</span></div>${renderTimelineGroups(view.monthGroups)}</div>`
-        : '';
+      const tableHtml = renderCalendarSheetTable(grid, termLabel, todayStr);
 
       if (opts.homeMode) {
-        const updated = formatUpdatedAt(response && response.updatedAt);
         container.innerHTML = `
           <div class="cal-home">
             <div class="dash-header">
@@ -891,23 +958,23 @@
               </div>
               ${renderSourceLink(response && response.sourceUrl)}
             </div>
-            ${summaryHtml}
-            ${controlsHtml}
-            ${timelineHtml}
+            ${toolbarHtml}
+            ${tableHtml}
           </div>
         `;
       } else {
         container.innerHTML = `
           <section class="dash-root">
             ${renderHeader(DASHBOARD_MODULES.calendar, response, termLabel)}
-            ${summaryHtml}
-            ${controlsHtml}
-            ${timelineHtml}
+            ${toolbarHtml}
+            ${tableHtml}
           </section>
         `;
       }
 
-      // 綁定事件
+      const wrap = container.querySelector('.cal-sheet-wrap');
+      if (wrap && state.expanded) wrap.classList.add('is-expanded');
+
       container.querySelectorAll('[data-cal-audience]').forEach((btn) => {
         btn.addEventListener('click', () => {
           state.audience = btn.getAttribute('data-cal-audience');
@@ -915,34 +982,21 @@
         });
       });
 
-      const monthSelect = container.querySelector('[data-cal-month]');
-      if (monthSelect) {
-        monthSelect.addEventListener('change', () => {
-          state.month = Number(monthSelect.value) || 0;
-          paint();
-        });
-      }
-
-      const keywordInput = container.querySelector('[data-cal-keyword]');
-      if (keywordInput) {
-        keywordInput.addEventListener('input', () => {
-          state.keyword = keywordInput.value;
-          const nextView = computeCalendarView((response && response.data) || {}, state);
-          const timelineContainer = container.querySelector('.dash-card');
-          if (timelineContainer) {
-            const sub = timelineContainer.querySelector('.dash-card-sub');
-            if (sub) sub.textContent = `共 ${nextView.filteredCount} 項`;
-            const oldTl = timelineContainer.querySelector('.cal-timeline, .dash-empty');
-            if (oldTl) oldTl.outerHTML = renderTimelineGroups(nextView.monthGroups);
-          }
-        });
-      }
-
       const expandBtn = container.querySelector('[data-cal-expand]');
-      if (expandBtn) {
+      if (expandBtn && wrap) {
         expandBtn.addEventListener('click', () => {
           state.expanded = !state.expanded;
-          paint();
+          wrap.classList.toggle('is-expanded', state.expanded);
+          expandBtn.setAttribute('aria-expanded', String(state.expanded));
+          expandBtn.textContent = state.expanded ? '收合捲動檢視' : '展開全表';
+        });
+      }
+
+      const jumpBtn = container.querySelector('[data-cal-jump-today]');
+      if (jumpBtn) {
+        jumpBtn.addEventListener('click', () => {
+          const target = container.querySelector('.cal-row-dates.is-current-week');
+          if (target) target.scrollIntoView({ behavior: 'smooth', block: 'center' });
         });
       }
     }
@@ -1921,9 +1975,7 @@
         safeExternalUrl,
         mean,
         formatPct,
-        formatDateRange,
-        diffDays,
-        computeCalendarView,
+        resolveCalendarGrid,
         computeChurchLifeStats,
         computeCampusView,
         computeConferenceStats,
