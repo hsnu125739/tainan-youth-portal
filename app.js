@@ -14,16 +14,30 @@
   };
 
   const TYPE_META = {
-    folder: { label: '資料夾', icon: '📁', group: 'folder' },
-    spreadsheet: { label: '試算表', icon: '📊', group: 'spreadsheet' },
-    form: { label: '表單', icon: '📝', group: 'form' },
-    document: { label: '文件', icon: '📄', group: 'doc' },
-    pdf: { label: 'PDF', icon: '📑', group: 'doc' },
-    presentation: { label: '簡報', icon: '📽️', group: 'presentation' },
-    image: { label: '圖片', icon: '🖼️', group: 'other' },
-    video: { label: '影片', icon: '🎬', group: 'other' },
-    other: { label: '連結', icon: '🔗', group: 'other' }
+    folder: { label: '資料夾', group: 'folder' },
+    spreadsheet: { label: '試算表', group: 'spreadsheet' },
+    form: { label: '表單', group: 'form' },
+    document: { label: '文件', group: 'doc' },
+    pdf: { label: 'PDF', group: 'doc' },
+    presentation: { label: '簡報', group: 'presentation' },
+    image: { label: '圖片', group: 'other' },
+    video: { label: '影片', group: 'other' },
+    other: { label: '連結', group: 'other' }
   };
+
+  // 與 Google Drive 一致的官方配色與造型向量圖示（免外部圖檔請求、離線與深淺色皆清晰）
+  const DRIVE_ICON_BODY = {
+    folder: '<path fill="var(--drive-folder-color, #5F6368)" d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2z"/>',
+    spreadsheet: '<rect x="3" y="3" width="18" height="18" rx="2.5" fill="#0F9D58"/><path fill="#fff" d="M6.5 7.5h11v9h-11v-9zm1.5 1.5v2h3V9H8zm4.5 0v2h3.5V9h-3.5zM8 12.5V15h3v-2.5H8zm4.5 0V15h3.5v-2.5h-3.5z"/>',
+    document: '<rect x="3" y="3" width="18" height="18" rx="2.5" fill="#4285F4"/><path fill="#fff" d="M7 8h10v1.7H7V8zm0 3.2h10v1.7H7v-1.7zm0 3.2h6.8v1.7H7v-1.7z"/>',
+    presentation: '<rect x="3" y="3" width="18" height="18" rx="2.5" fill="#F4B400"/><path fill="#fff" d="M6.5 7.5h11v9h-11v-9zm1.6 1.6v5.8h7.8V9.1H8.1z"/>',
+    form: '<rect x="3" y="3" width="18" height="18" rx="2.5" fill="#7248B9"/><path fill="#fff" d="M7.8 8.7a1 1 0 1 1 0-2 1 1 0 0 1 0 2zm2.2-1.6h7v1.5h-7V7.1zm-2.2 5.9a1 1 0 1 1 0-2 1 1 0 0 1 0 2zm2.2-1.6h7v1.5h-7v-1.5zm-2.2 5.9a1 1 0 1 1 0-2 1 1 0 0 1 0 2zm2.2-1.6h7v1.5h-7v-1.5z"/>',
+    pdf: '<rect x="3" y="3" width="18" height="18" rx="2.5" fill="#EA4335"/><text x="12" y="14.9" text-anchor="middle" fill="#fff" font-family="system-ui,Arial,sans-serif" font-size="7.4" font-weight="800" letter-spacing="-0.2">PDF</text>',
+    image: '<rect x="3" y="3" width="18" height="18" rx="2.5" fill="#EA4335"/><circle cx="9.2" cy="9.2" r="1.5" fill="#fff"/><path fill="#fff" d="M6.2 17l3.6-4.4 2.5 3 2.1-2.5 3.4 3.9H6.2z"/>',
+    video: '<rect x="3" y="3" width="18" height="18" rx="2.5" fill="#EA4335"/><path fill="#fff" d="M9.8 8.2l6.4 3.8-6.4 3.8V8.2z"/>',
+    other: '<path fill="#5F6368" d="M6 2h8l5 5v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zm7 1.5V8h4.5L13 3.5z"/>'
+  };
+  const DRIVE_SHORTCUT_BADGE = '<circle cx="6.2" cy="17.8" r="4.6" fill="#fff" stroke="#CBD5E1" stroke-width="0.9"/><path fill="#3C4043" d="M4.2 19.6c.4-1.7 1.6-2.7 3.3-2.9v1.3l2.2-2.1-2.2-2.1v1.3c-2.3.3-3.5 1.8-3.3 4.5z"/>';
 
   const FILTER_LABELS = [
     { key: 'all', label: '全部類型' },
@@ -38,8 +52,9 @@
   const ALBUM_FOLDER_NAME = '相簿';
   const LAZY_PAGE_SIZE = 20;
 
-  function getTypeIcon(type) {
-    return (TYPE_META[type] || TYPE_META.other).icon;
+  function getTypeIcon(type, isShortcut) {
+    const body = DRIVE_ICON_BODY[type] || DRIVE_ICON_BODY.other;
+    return `<svg class="drive-icon" viewBox="0 0 24 24" aria-hidden="true">${body}${isShortcut ? DRIVE_SHORTCUT_BADGE : ''}</svg>`;
   }
 
   function getFilterGroup(type) {
@@ -140,6 +155,7 @@
     let bootstrap = null;
     const nodeIndex = new Map();
     const nodesById = new Map();
+    const hotScoreById = new Map();
     let allItems = [];
     const favorites = Array.isArray(readJson(STORAGE_KEYS.FAVORITES, []))
       ? readJson(STORAGE_KEYS.FAVORITES, [])
@@ -158,42 +174,49 @@
       if (!list.includes(node)) list.push(node);
     }
 
+    function upsertNodeEntry(entry, dedupeByParent) {
+      const node = entry.node;
+      trackNodeById(node);
+      // 若同一目標資料夾有多個捷徑，優先保留較淺層（例如根目錄捷徑）作為主索引，避免側邊欄展開錯位
+      const prev = nodeIndex.get(node.id);
+      if (!prev || entry.ancestors.length < prev.ancestors.length) {
+        nodeIndex.set(node.id, entry);
+      }
+      if (!dedupeByParent || !allItems.some(e => e.node.id === node.id && e.parentId === entry.parentId)) {
+        allItems.push(entry);
+      }
+    }
+
     function rebuildNodeIndex() {
       nodeIndex.clear();
       nodesById.clear();
+      hotScoreById.clear();
       allItems = [];
+      (bootstrap?.hotItems || []).forEach(item => {
+        if (item && item.id) hotScoreById.set(item.id, Number(item.score) || 0);
+      });
 
       const rootFiles = bootstrap?.rootFiles || [];
       rootFiles.forEach(file => {
-        const entry = {
+        upsertNodeEntry({
           node: { ...file, isArchive: false },
           parentId: null,
           ancestors: [],
           isAlbumChild: false,
           inArchive: false
-        };
-        nodeIndex.set(file.id, entry);
-        trackNodeById(entry.node);
-        allItems.push(entry);
+        }, false);
       });
 
       const walk = (nodes, parentId, ancestors, parentIsAlbum, parentInArchive) => {
         (nodes || []).forEach(node => {
           const inArchive = Boolean(parentInArchive || node.isArchive);
-          const entry = {
+          upsertNodeEntry({
             node,
             parentId,
             ancestors,
             isAlbumChild: parentIsAlbum,
             inArchive
-          };
-          trackNodeById(node);
-          // 若同一目標資料夾有多個捷徑，優先保留較淺層（例如根目錄捷徑）作為主索引，避免側邊欄展開錯位
-          const prev = nodeIndex.get(node.id);
-          if (!prev || entry.ancestors.length < prev.ancestors.length) {
-            nodeIndex.set(node.id, entry);
-          }
-          allItems.push(entry);
+          }, false);
 
           if (node.type === 'folder' && Array.isArray(node.children) && node.children.length > 0) {
             const isAlbumRoot = node.name === ALBUM_FOLDER_NAME;
@@ -399,21 +422,13 @@
           if (!sib.children.some(c => c.id === item.id)) sib.children.push(item);
         });
         added += 1;
-        trackNodeById(item);
-        const childEntry = {
+        upsertNodeEntry({
           node: item,
           parentId: parentEntry.node.id,
           ancestors,
           isAlbumChild: parentEntry.node.name === ALBUM_FOLDER_NAME,
           inArchive: Boolean(parentEntry.inArchive || item.isArchive)
-        };
-        const prev = nodeIndex.get(item.id);
-        if (!prev || childEntry.ancestors.length < prev.ancestors.length) {
-          nodeIndex.set(item.id, childEntry);
-        }
-        if (!allItems.some(e => e.node.id === item.id && e.parentId === parentEntry.node.id)) {
-          allItems.push(childEntry);
-        }
+        }, true);
       });
       siblings.forEach(sib => {
         sib.lazyLoaded = parentEntry.node.lazyLoaded;
@@ -475,8 +490,7 @@
             isAlbumChild: false,
             inArchive: false
           };
-          nodeIndex.set(folderId, entry);
-          allItems.push(entry);
+          upsertNodeEntry(entry, true);
         } else {
           entry.node.lazyLoaded = true;
           entry.node.hasMore = Boolean(res.hasMore);
@@ -562,6 +576,19 @@
       };
     }
 
+    function getRecentFiles() {
+      const seen = new Set();
+      const files = [];
+      const add = (node) => {
+        if (!node || node.type === 'folder' || !node.id || seen.has(node.id)) return;
+        seen.add(node.id);
+        files.push(node);
+      };
+      allItems.forEach(entry => add(entry.node));
+      (bootstrap?.recentFiles || []).forEach(add);
+      return files.sort((a, b) => String(b.modifiedTime || '').localeCompare(String(a.modifiedTime || '')));
+    }
+
     function search(query, filterType) {
       const q = String(query || '').trim().toLowerCase();
       const type = filterType || 'all';
@@ -574,7 +601,71 @@
           (node.path || '').toLowerCase().includes(q)
         );
       });
+      matches.sort((a, b) => {
+        const scoreDiff = (hotScoreById.get(b.node.id) || 0) - (hotScoreById.get(a.node.id) || 0);
+        if (scoreDiff !== 0) return scoreDiff;
+        const modDiff = String(b.node.modifiedTime || '').localeCompare(String(a.node.modifiedTime || ''));
+        if (modDiff !== 0) return modDiff;
+        return compareNodeNames(a.node, b.node);
+      });
       return q ? matches.slice(0, 60) : matches.filter(e => e.node.type !== 'folder').slice(0, 12);
+    }
+
+    function getSidebarProjection(activeFolderId, showArchive) {
+      const expandedIds = new Set();
+      const activeEntry = activeFolderId ? nodeIndex.get(activeFolderId) : null;
+      if (activeEntry) {
+        activeEntry.ancestors.forEach(a => expandedIds.add(a.id));
+        expandedIds.add(activeEntry.node.id);
+      }
+      const { numbered, others } = getSidebarGroups();
+
+      function describeNode(node, depth) {
+        const isExpanded = expandedIds.has(node.id);
+        const isAlbumRoot = node.name === ALBUM_FOLDER_NAME;
+        const isLoadingLazy = Boolean(node.lazy && loadingLazyIds.has(node.id));
+        const showLazyMore = Boolean(isExpanded && node.lazy && node.hasMore && !isLoadingLazy);
+        const childFolders = (node.children || []).filter(c => {
+          if (c.type !== 'folder') return false;
+          if (c.isArchive && !showArchive && !expandedIds.has(c.id)) return false;
+          return true;
+        }).sort(compareNodeNames);
+        const showChildren = isExpanded && !isAlbumRoot && depth < 12 && (childFolders.length > 0 || isLoadingLazy || showLazyMore);
+        return {
+          node,
+          isActive: activeFolderId === node.id,
+          isAlbumRoot,
+          isLoadingLazy,
+          showLazyMore,
+          showChildren,
+          children: showChildren ? childFolders.map(c => describeNode(c, depth + 1)) : []
+        };
+      }
+
+      return {
+        favoriteCount: favorites.length,
+        numbered: numbered.map(f => describeNode(f, 0)),
+        others: others.map(f => describeNode(f, 0))
+      };
+    }
+
+    function getFolderViewState(folderId, viewOpts) {
+      const data = getFolderItems(folderId, viewOpts);
+      if (!data) {
+        const canDeepLink = !isOffline && Boolean(token) && !failedLazyIds.has(folderId) && /^[A-Za-z0-9_-]{10,}$/.test(folderId);
+        return { status: canDeepLink ? 'deep-link-load' : 'not-found' };
+      }
+      const folder = data.entry.node;
+      const rawCount = (folder.children || []).length;
+      const needsLoad = Boolean(folder.lazy && !folder.lazyLoaded);
+      return {
+        status: needsLoad ? 'needs-load' : 'ready',
+        ...data,
+        isAlbumRoot: folder.name === ALBUM_FOLDER_NAME,
+        rawCount,
+        hasMoreLazy: Boolean(folder.lazy && folder.hasMore),
+        allLazyLoaded: Boolean(folder.lazy && folder.lazyLoaded && !folder.hasMore && rawCount > 0)
+      };
     }
 
     return {
@@ -595,13 +686,15 @@
       loadDashboard,
       loadLazyFolder,
       isLazyLoading: (id) => loadingLazyIds.has(id),
-      hasLazyFailed: (id) => failedLazyIds.has(id),
       trackFileAccess,
       findFileById,
       getFavoriteItems,
       toggleFavorite,
       getSidebarGroups,
+      getSidebarProjection,
       getFolderItems,
+      getFolderViewState,
+      getRecentFiles,
       search
     };
   }
@@ -622,8 +715,10 @@
   }
 
   const config = window.PORTAL_CONFIG || { apiUrl: '', siteTitle: '臺南市召會青少年服事入口網站' };
+  const browserStorage = createBrowserStorageAdapter();
   const client = createPortalClient({
     apiUrl: config.apiUrl,
+    storage: browserStorage,
     offlineBootstrap: config.offlineBootstrap,
     offlineDashboards: config.offlineDashboards,
     onUnauthorized: () => openPasscodeDialog('通行碼已變更或失效，請重新輸入。')
@@ -686,9 +781,7 @@
     fetchBootstrap({ silent: Boolean(cached && cached.ok) });
   }
 
-  function applyBootstrap(data, options) {
-    if (!data) return;
-    client.applyBootstrap(data, options);
+  function renderAppShell() {
     renderSidebar();
     renderSidebarFooter();
     renderBreadcrumbs();
@@ -696,10 +789,16 @@
     updateMobileNavState();
   }
 
+  function applyBootstrap(data, options) {
+    if (!data) return;
+    client.applyBootstrap(data, options);
+    renderAppShell();
+  }
+
   async function fetchBootstrap(options) {
     try {
-      const data = await client.fetchBootstrap({ timeoutMs: options && options.timeoutMs });
-      applyBootstrap(data, { persist: false });
+      await client.fetchBootstrap({ timeoutMs: options && options.timeoutMs });
+      renderAppShell();
       if (options && options.notify) {
         showToast('已更新至最新雲端資料');
       }
@@ -723,10 +822,10 @@
     submitBtn.textContent = '驗證中…';
 
     try {
-      const data = await client.login(passcode);
+      await client.login(passcode);
       document.getElementById('passcode-dialog').close();
       input.value = '';
-      applyBootstrap(data, { persist: false });
+      renderAppShell();
       showToast('驗證成功，歡迎使用青少年服事入口網站');
     } catch (err) {
       errEl.textContent = err.code === 'UNAUTHORIZED'
@@ -751,7 +850,7 @@
       const result = await client.sync(label => {
         if (syncBtn) syncBtn.textContent = label;
       });
-      applyBootstrap(client.getBootstrap(), { persist: false });
+      renderAppShell();
       renderSettingsStatus();
       if (result.dashError) {
         showToast(`目錄已更新（${result.folderCount} 資料夾／${result.fileCount} 檔案），但報表更新失敗：${result.dashError.message}`);
@@ -807,14 +906,7 @@
     if (!container) return;
 
     const { type, folderId } = state.route;
-    const activeEntry = folderId ? client.getNodeEntry(folderId) : null;
-    const expandedIds = new Set();
-    if (activeEntry) {
-      activeEntry.ancestors.forEach(a => expandedIds.add(a.id));
-      expandedIds.add(activeEntry.node.id);
-    }
-
-    const { numbered, others } = client.getSidebarGroups();
+    const proj = client.getSidebarProjection(folderId, state.folderView.showArchive);
 
     let html = `
       <button type="button" class="tree-item ${type === 'home' ? 'active' : ''}" data-nav="#">
@@ -828,38 +920,27 @@
           <span class="tree-item-icon" aria-hidden="true">⭐</span>
           <span class="tree-item-text">常用收藏</span>
         </span>
-        <span class="tree-meta"><span class="tree-badge">${client.getFavorites().length}</span></span>
+        <span class="tree-meta"><span class="tree-badge">${proj.favoriteCount}</span></span>
       </button>
     `;
 
-    if (numbered.length > 0) {
+    if (proj.numbered.length > 0) {
       html += `<div class="nav-section-title">服事分類</div>`;
-      html += numbered.map(f => renderSidebarNode(f, expandedIds, folderId, 0)).join('');
+      html += proj.numbered.map(renderSidebarNode).join('');
     }
-    if (others.length > 0) {
+    if (proj.others.length > 0) {
       html += `<div class="nav-section-title">其他資源庫</div>`;
-      html += others.map(f => renderSidebarNode(f, expandedIds, folderId, 0)).join('');
+      html += proj.others.map(renderSidebarNode).join('');
     }
 
     container.innerHTML = html;
     container.querySelector('.tree-item.active')?.scrollIntoView({ block: 'nearest' });
   }
 
-  function renderSidebarNode(node, expandedIds, activeFolderId, depth) {
-    const isActive = activeFolderId === node.id;
-    const isExpanded = expandedIds.has(node.id);
+  function renderSidebarNode(vm) {
+    const { node, isActive, isAlbumRoot, isLoadingLazy, showLazyMore, showChildren, children } = vm;
     const dashMod = getDashboardModule(node);
-    const childFolders = (node.children || []).filter(c => {
-      if (c.type !== 'folder') return false;
-      if (c.isArchive && !state.folderView.showArchive && !expandedIds.has(c.id)) return false;
-      return true;
-    }).sort(compareNodeNames);
-    const isAlbumRoot = node.name === ALBUM_FOLDER_NAME;
-    const isLoadingLazy = Boolean(node.lazy && client.isLazyLoading(node.id));
-    const showLazyMore = Boolean(isExpanded && node.lazy && node.hasMore && !isLoadingLazy);
-    const showChildren = isExpanded && !isAlbumRoot && depth < 12 && (childFolders.length > 0 || isLoadingLazy || showLazyMore);
-
-    const icon = node.isShortcut ? '↪️' : (isAlbumRoot ? '🖼️' : '📁');
+    const icon = getTypeIcon(isAlbumRoot ? 'image' : 'folder', node.isShortcut);
     const hash = `#drive/${encodeURIComponent(node.id)}`;
 
     let html = `
@@ -876,7 +957,7 @@
 
     if (showChildren) {
       html += `<div class="tree-subitems">`;
-      html += childFolders.map(c => renderSidebarNode(c, expandedIds, activeFolderId, depth + 1)).join('');
+      html += children.map(renderSidebarNode).join('');
       if (isLoadingLazy) {
         html += `<div class="tree-lazy-status">載入子資料夾中…</div>`;
       } else if (showLazyMore) {
@@ -983,7 +1064,9 @@
     const favItems = client.getFavoriteItems();
     const hotItems = bs.hotItems || [];
     const pinnedItems = [...(bs.pinned || [])].sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
-    const recentFiles = (bs.recentFiles || []).slice(0, 5);
+    const allRecentFiles = client.getRecentFiles();
+    const RECENT_BATCH_SIZE = 5;
+    const initialRecentFiles = allRecentFiles.slice(0, RECENT_BATCH_SIZE);
     const rootFiles = bs.rootFiles || [];
     const syncLabel = isOffline
       ? '離線預覽（去識別化範例資料）'
@@ -1022,7 +1105,7 @@
           <div class="favorites-strip">
             ${favItems.map(item => `
               <a class="favorite-chip" href="${escapeAttr(sanitizeUrl(item.url))}" target="_blank" rel="noopener noreferrer" data-track-id="${escapeAttr(item.id)}" title="${escapeAttr(item.name)}">
-                <span class="fav-icon" aria-hidden="true">${getTypeIcon(item.type)}</span>
+                <span class="fav-icon" aria-hidden="true">${getTypeIcon(item.type, item.isShortcut)}</span>
                 <span class="fav-text-wrap"><span class="fav-text-marquee">${escapeHtml(item.name)}</span></span>
                 <span class="fav-arrow" aria-hidden="true">↗</span>
               </a>
@@ -1045,7 +1128,7 @@
               <a class="hot-card" href="${escapeAttr(sanitizeUrl(item.url))}" target="_blank" rel="noopener noreferrer" data-track-id="${escapeAttr(item.id)}" title="${escapeAttr(item.name)}">
                 <span class="hot-rank ${idx < 3 ? 'is-top' : ''}">${idx + 1}</span>
                 <div class="hot-body">
-                  <div class="hot-title">${getTypeIcon(item.type)} ${escapeHtml(item.name)}</div>
+                  <div class="hot-title">${getTypeIcon(item.type, item.isShortcut)}<span class="hot-title-text">${escapeHtml(item.name)}</span></div>
                   <div class="hot-meta">
                     <span class="hot-path">${escapeHtml(item.path || '根目錄')}</span>
                   </div>
@@ -1073,14 +1156,14 @@
               </button>
             </div>
           </div>
-          <div class="pinned-horizontal-row no-scrollbar" id="pinned-carousel">
+          <div class="card-carousel-row no-scrollbar" id="pinned-carousel" tabindex="0" role="region" aria-roledescription="carousel" aria-label="管理者置頂焦點">
             ${pinnedItems.map(item => renderResourceCardHtml(item, { isPinned: true })).join('')}
           </div>
         </section>
       `;
     }
 
-    // ⑤ 📄 總覽核心檔案（根資料夾最外層檔案）
+    // ⑤ 📄 總覽核心檔案（根資料夾最外層檔案，允許多行排列）
     if (rootFiles.length > 0) {
       html += `
         <section aria-labelledby="sec-root-title">
@@ -1095,26 +1178,26 @@
       `;
     }
 
-    // ⑥ 🆕 雲端最近更新 Top 5
-    if (recentFiles.length > 0) {
+    // ⑥ 🆕 雲端最近更新（強制單行卡片，往右滑動自動載入更多）
+    if (initialRecentFiles.length > 0) {
       html += `
         <section aria-labelledby="sec-recent-title">
           <div class="section-header">
             <h2 class="section-title" id="sec-recent-title">🆕 雲端最近更新</h2>
-            <span class="section-subtitle">依最後異動時間排序（前 5 筆）</span>
+            <div class="section-header-actions">
+              <span class="section-subtitle" id="recent-count-label">已顯示 ${initialRecentFiles.length} / ${allRecentFiles.length} 筆</span>
+              <div class="carousel-nav-controls">
+                <button type="button" class="carousel-nav-btn" id="recent-prev-btn" aria-label="向左捲動最近更新" disabled>
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
+                </button>
+                <button type="button" class="carousel-nav-btn" id="recent-next-btn" aria-label="向右捲動並載入更多最近更新">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
+                </button>
+              </div>
+            </div>
           </div>
-          <div class="recent-list">
-            ${recentFiles.map(item => `
-              <a class="recent-row" href="${escapeAttr(sanitizeUrl(item.url))}" target="_blank" rel="noopener noreferrer" data-track-id="${escapeAttr(item.id)}">
-                <span class="recent-icon" aria-hidden="true">${getTypeIcon(item.type)}</span>
-                <div class="recent-main">
-                  <div class="recent-name">${escapeHtml(item.name)}</div>
-                  <div class="recent-path">${escapeHtml(item.path || '根目錄')}</div>
-                </div>
-                <span class="recent-time">${escapeHtml(formatRelativeTime(item.modifiedTime))}</span>
-                <span class="recent-arrow" aria-hidden="true">↗</span>
-              </a>
-            `).join('')}
+          <div class="card-carousel-row no-scrollbar" id="recent-carousel" tabindex="0" role="region" aria-roledescription="carousel" aria-label="雲端最近更新">
+            ${initialRecentFiles.map(item => renderResourceCardHtml(item, { showPath: true })).join('')}
           </div>
         </section>
       `;
@@ -1144,7 +1227,12 @@
     }
 
     initFavoritesMarquee();
-    initPinnedCarousel();
+    initHorizontalCarousel(
+      document.getElementById('pinned-carousel'),
+      document.getElementById('pinned-prev-btn'),
+      document.getElementById('pinned-next-btn')
+    );
+    initRecentCarousel(allRecentFiles, initialRecentFiles.length, RECENT_BATCH_SIZE);
   }
 
   /* ========================================================================
@@ -1153,19 +1241,18 @@
 
   function renderFolderView(container, folderId, tab) {
     disconnectLazyObserver();
-    const folderData = client.getFolderItems(folderId, state.folderView);
-    if (!folderData) {
-      // 直接重整深層懶載入子資料夾連結時，嘗試向後端即時載入該層
-      if (!isOffline && client.getToken() && !client.hasLazyFailed(folderId) && /^[A-Za-z0-9_-]{10,}$/.test(folderId)) {
-        container.innerHTML = `
-          <div class="dash-skeleton" aria-label="載入資料夾中">
-            <div class="dash-skeleton-kpi" style="height: 72px;"></div>
-            <div class="dash-skeleton-chart" style="height: 220px;"></div>
-          </div>
-        `;
-        triggerLazyFolderLoad(folderId, false);
-        return;
-      }
+    const view = client.getFolderViewState(folderId, state.folderView);
+    if (view.status === 'deep-link-load') {
+      container.innerHTML = `
+        <div class="dash-skeleton" aria-label="載入資料夾中">
+          <div class="dash-skeleton-kpi" style="height: 72px;"></div>
+          <div class="dash-skeleton-chart" style="height: 220px;"></div>
+        </div>
+      `;
+      triggerLazyFolderLoad(folderId, false);
+      return;
+    }
+    if (view.status === 'not-found') {
       container.innerHTML = `
         <div class="empty-state">
           <div class="empty-state-icon" aria-hidden="true">📂</div>
@@ -1177,9 +1264,8 @@
       return;
     }
 
-    const { entry, archiveFolderCount, folders: sortedFolders, files: sortedFiles } = folderData;
+    const { entry, archiveFolderCount, folders: sortedFolders, files: sortedFiles, isAlbumRoot, rawCount, hasMoreLazy, allLazyLoaded } = view;
     const folder = entry.node;
-    const isAlbumRoot = folder.name === ALBUM_FOLDER_NAME;
     const dashMod = getDashboardModule(folder);
     const activeTab = dashMod && tab === 'dashboard' ? 'dashboard' : 'files';
     const driveUrl = sanitizeUrl(folder.url);
@@ -1187,7 +1273,7 @@
     let html = `
       <div class="page-header">
         <div class="page-title-row">
-          <span class="page-icon-large" aria-hidden="true">${folder.isShortcut ? '↪️' : (isAlbumRoot ? '🖼️' : '📁')}</span>
+          <span class="page-icon-large" aria-hidden="true">${getTypeIcon(isAlbumRoot ? 'image' : 'folder', folder.isShortcut)}</span>
           <h1 class="page-title">${escapeHtml(folder.name)}</h1>
           ${entry.inArchive ? `<span class="archive-pill">歷史封存</span>` : ''}
           ${folder.isShortcut ? `<span class="archive-pill">雲端捷徑</span>` : ''}
@@ -1199,7 +1285,7 @@
     `;
 
     // 尚未展開的懶載入子資料夾：點入才即時載入前 N 筆
-    if (folder.lazy && !folder.lazyLoaded && activeTab === 'files') {
+    if (view.status === 'needs-load' && activeTab === 'files') {
       html += `
         <div id="folder-tabpanel">
           <div class="dash-skeleton" aria-label="按需載入資料夾中">
@@ -1305,15 +1391,14 @@
       `;
     }
 
-    const rawCount = (folder.children || []).length;
-    if (folder.lazy && folder.hasMore) {
+    if (hasMoreLazy) {
       html += `
         <div id="lazy-load-sentinel" class="lazy-load-bar">
           <button type="button" class="btn-secondary" id="lazy-load-more-btn">載入更多項目（每次 ${LAZY_PAGE_SIZE} 筆）</button>
           <span class="lazy-load-meta">已載入 ${rawCount} 項・瀏覽到底自動載入</span>
         </div>
       `;
-    } else if (folder.lazy && folder.lazyLoaded && rawCount > 0) {
+    } else if (allLazyLoaded) {
       html += `<div class="lazy-load-end">已顯示此資料夾全部 ${rawCount} 個項目</div>`;
     }
 
@@ -1332,7 +1417,7 @@
       renderCurrentView();
     });
 
-    if (folder.lazy && folder.hasMore) {
+    if (hasMoreLazy) {
       attachLazyScrollObserver(folder.id);
     }
   }
@@ -1411,7 +1496,7 @@
     if (isAlbumChild) {
       return `
         <a class="folder-card" href="${escapeAttr(targetUrl)}" target="_blank" rel="noopener noreferrer" data-track-id="${escapeAttr(folder.id)}">
-          <span class="folder-icon-wrap" aria-hidden="true">🖼️</span>
+          <span class="folder-icon-wrap" aria-hidden="true">${getTypeIcon('image')}</span>
           <div class="folder-card-body">
             <div class="folder-name">${escapeHtml(folder.name)}</div>
             <div class="folder-meta-line"><span>開啟雲端相簿 ↗</span></div>
@@ -1426,7 +1511,7 @@
 
     return `
       <button type="button" class="folder-card ${folder.isArchive ? 'is-archive' : ''}" data-nav="#drive/${escapeAttr(encodeURIComponent(folder.id))}">
-        <span class="folder-icon-wrap" aria-hidden="true">${folder.isShortcut ? '↪️' : '📂'}</span>
+        <span class="folder-icon-wrap" aria-hidden="true">${getTypeIcon('folder', folder.isShortcut)}</span>
         <div class="folder-card-body">
           <div class="folder-name">${escapeHtml(folder.name)}</div>
           <div class="folder-meta-line">
@@ -1522,7 +1607,7 @@
         <div class="resource-main">
           <div class="resource-badge-row">
             <span class="type-pill">
-              <span aria-hidden="true">${meta.icon}</span>
+              ${getTypeIcon(item.type, item.isShortcut)}
               <span>${escapeHtml(meta.label)}</span>
               ${item.isShortcut ? '<span>· 捷徑</span>' : ''}
             </span>
@@ -1736,7 +1821,7 @@
       const actionLabel = n.type === 'folder' && !entry.isAlbumChild ? '瀏覽資料夾 →' : '開啟 ↗';
       return `
         <button type="button" id="search-opt-${idx}" role="option" aria-selected="${isSelected}" class="search-result-item ${isSelected ? 'is-selected' : ''}" data-search-idx="${idx}">
-          <span class="search-item-icon" aria-hidden="true">${getTypeIcon(n.type)}</span>
+          <span class="search-item-icon" aria-hidden="true">${getTypeIcon(n.type, n.isShortcut)}</span>
           <span class="search-item-body">
             <span class="search-item-path">${escapeHtml(n.path || '根目錄')}</span>
             <span class="search-item-title">
@@ -1805,7 +1890,7 @@
   }
 
   function getStoredColorScheme() {
-    const v = safeStorageGet(STORAGE_KEYS.COLOR_SCHEME);
+    const v = browserStorage.getItem(STORAGE_KEYS.COLOR_SCHEME);
     return (v === 'light' || v === 'dark') ? v : null;
   }
 
@@ -1830,9 +1915,9 @@
     const target = currentRendered === 'dark' ? 'light' : 'dark';
     const systemPref = state.mediaQueryDark.matches ? 'dark' : 'light';
     if (target === systemPref) {
-      safeStorageRemove(STORAGE_KEYS.COLOR_SCHEME);
+      browserStorage.removeItem(STORAGE_KEYS.COLOR_SCHEME);
     } else {
-      safeStorageSet(STORAGE_KEYS.COLOR_SCHEME, target);
+      browserStorage.setItem(STORAGE_KEYS.COLOR_SCHEME, target);
     }
     applyEffectiveTheme();
     syncThemeButtonsUI();
@@ -1840,9 +1925,9 @@
 
   function setColorSchemePreference(choice) {
     if (choice === 'system') {
-      safeStorageRemove(STORAGE_KEYS.COLOR_SCHEME);
+      browserStorage.removeItem(STORAGE_KEYS.COLOR_SCHEME);
     } else if (choice === 'light' || choice === 'dark') {
-      safeStorageSet(STORAGE_KEYS.COLOR_SCHEME, choice);
+      browserStorage.setItem(STORAGE_KEYS.COLOR_SCHEME, choice);
     }
     applyEffectiveTheme();
     syncThemeButtonsUI();
@@ -1965,24 +2050,67 @@
     });
   }
 
-  function initPinnedCarousel() {
-    const carousel = document.getElementById('pinned-carousel');
+  function initHorizontalCarousel(carousel, prevBtn, nextBtn, opts) {
     if (!carousel) return;
-    const prevBtn = document.getElementById('pinned-prev-btn');
-    const nextBtn = document.getElementById('pinned-next-btn');
+    const hasMore = (opts && opts.hasMore) || (() => false);
+    const onLoadMore = (opts && opts.onLoadMore) || (() => false);
+    const controls = carousel.previousElementSibling?.querySelector('.carousel-nav-controls');
+    const prefersReducedMotion = () => window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
     const updateBtns = () => {
+      const more = hasMore();
       const maxScroll = carousel.scrollWidth - carousel.clientWidth;
-      const controls = carousel.previousElementSibling?.querySelector('.carousel-nav-controls');
-      if (controls) controls.hidden = maxScroll <= 4;
-      if (prevBtn) prevBtn.disabled = carousel.scrollLeft <= 4;
-      if (nextBtn) nextBtn.disabled = maxScroll <= 4 || carousel.scrollLeft >= maxScroll - 4;
+      if (controls) controls.hidden = !more && maxScroll <= 4;
+      const prevDisabled = carousel.scrollLeft <= 4;
+      const nextDisabled = !more && (maxScroll <= 4 || carousel.scrollLeft >= maxScroll - 4);
+      if (prevBtn) {
+        const wasFocused = document.activeElement === prevBtn;
+        prevBtn.disabled = prevDisabled;
+        if (wasFocused && prevDisabled && nextBtn && !nextDisabled) nextBtn.focus();
+      }
+      if (nextBtn) {
+        const wasFocused = document.activeElement === nextBtn;
+        nextBtn.disabled = nextDisabled;
+        if (wasFocused && nextDisabled && prevBtn && !prevDisabled) prevBtn.focus();
+      }
     };
 
-    prevBtn?.addEventListener('click', () => carousel.scrollBy({ left: -312, behavior: 'smooth' }));
-    nextBtn?.addEventListener('click', () => carousel.scrollBy({ left: 312, behavior: 'smooth' }));
-    carousel.addEventListener('scroll', updateBtns, { passive: true });
-    setTimeout(updateBtns, 60);
+    const loadIfNearEnd = () => {
+      if (carousel.scrollLeft <= 0) return;
+      let guard = 0;
+      while (hasMore() && carousel.scrollLeft + carousel.clientWidth >= carousel.scrollWidth - 120 && guard < 3) {
+        if (!onLoadMore()) break;
+        guard++;
+      }
+    };
+
+    const scrollStep = () => Math.max(252, Math.floor(carousel.clientWidth * 0.75));
+    const scrollBehavior = () => (prefersReducedMotion() ? 'auto' : 'smooth');
+
+    prevBtn?.addEventListener('click', () => {
+      carousel.scrollBy({ left: -scrollStep(), behavior: scrollBehavior() });
+    });
+    nextBtn?.addEventListener('click', () => {
+      if (hasMore() && carousel.scrollLeft + carousel.clientWidth >= carousel.scrollWidth - scrollStep()) {
+        onLoadMore();
+      }
+      carousel.scrollBy({ left: scrollStep(), behavior: scrollBehavior() });
+      updateBtns();
+    });
+    carousel.addEventListener('scroll', () => {
+      loadIfNearEnd();
+      updateBtns();
+    }, { passive: true });
+
+    setTimeout(() => {
+      // 超寬螢幕若首批卡片尚未滿版，先補齊到可向右滑動
+      let guard = 0;
+      while (hasMore() && carousel.scrollWidth <= carousel.clientWidth + 40 && guard < 3) {
+        if (!onLoadMore()) break;
+        guard++;
+      }
+      updateBtns();
+    }, 60);
 
     let isDown = false;
     let startX = 0;
@@ -2007,6 +2135,34 @@
     });
   }
 
+  function initRecentCarousel(allFiles, initialCount, batchSize) {
+    const carousel = document.getElementById('recent-carousel');
+    if (!carousel) return;
+    let shown = initialCount;
+    const countLabel = document.getElementById('recent-count-label');
+
+    initHorizontalCarousel(
+      carousel,
+      document.getElementById('recent-prev-btn'),
+      document.getElementById('recent-next-btn'),
+      {
+        hasMore: () => shown < allFiles.length,
+        onLoadMore: () => {
+          if (shown >= allFiles.length) return false;
+          const nextBatch = allFiles.slice(shown, shown + batchSize);
+          if (!nextBatch.length) return false;
+          carousel.insertAdjacentHTML(
+            'beforeend',
+            nextBatch.map(item => renderResourceCardHtml(item, { showPath: true })).join('')
+          );
+          shown += nextBatch.length;
+          if (countLabel) countLabel.textContent = `已顯示 ${shown} / ${allFiles.length} 筆`;
+          return true;
+        }
+      }
+    );
+  }
+
   function toggleSidebar() {
     const sidebar = document.getElementById('sidebar');
     const backdrop = document.getElementById('sidebar-backdrop');
@@ -2016,7 +2172,7 @@
       backdrop?.classList.toggle('is-open', open);
     } else {
       sidebar.classList.toggle('collapsed');
-      safeStorageSet(STORAGE_KEYS.SIDEBAR_COLLAPSED, sidebar.classList.contains('collapsed') ? 'true' : 'false');
+      browserStorage.setItem(STORAGE_KEYS.SIDEBAR_COLLAPSED, sidebar.classList.contains('collapsed') ? 'true' : 'false');
     }
   }
 
@@ -2028,7 +2184,7 @@
   }
 
   function restoreSidebarCollapse() {
-    if (window.innerWidth >= 768 && safeStorageGet(STORAGE_KEYS.SIDEBAR_COLLAPSED) === 'true') {
+    if (window.innerWidth >= 768 && browserStorage.getItem(STORAGE_KEYS.SIDEBAR_COLLAPSED) === 'true') {
       document.getElementById('sidebar')?.classList.add('collapsed');
     }
   }
@@ -2145,15 +2301,5 @@
 
   function escapeAttr(str) {
     return escapeHtml(str);
-  }
-
-  function safeStorageGet(key) {
-    try { return localStorage.getItem(key); } catch (e) { return null; }
-  }
-  function safeStorageSet(key, val) {
-    try { localStorage.setItem(key, val); } catch (e) { /* ignore */ }
-  }
-  function safeStorageRemove(key) {
-    try { localStorage.removeItem(key); } catch (e) { /* ignore */ }
   }
 }(typeof window !== 'undefined' ? window : globalThis));

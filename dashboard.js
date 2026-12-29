@@ -69,35 +69,6 @@
 
   const CALENDAR_DAY_LABELS = ['日', '一', '二', '三', '四', '五', '六'];
 
-  const CALENDAR_DEFAULT_LEGEND = {
-    staff: [
-      { label: '得少', tone: 'derong' },
-      { label: '特會、訓練', tone: 'conference' },
-      { label: '成全聚會', tone: 'perfecting' },
-      { label: '福音', tone: 'gospel' },
-      { label: '召會行動', tone: 'church' },
-      { label: '家長服事者相調', tone: 'parents' }
-    ],
-    youth: [
-      { label: '得少', tone: 'derong' },
-      { label: '特會、訓練', tone: 'conference' },
-      { label: '成全聚會', tone: 'perfecting' },
-      { label: '福音', tone: 'gospel' }
-    ]
-  };
-
-  function classifyCalendarTone(title) {
-    const t = String(title || '');
-    if (/得榮|得少|生命成長園/.test(t)) return 'derong';
-    if (/召會|同工訓練|國際華語/.test(t)) return 'church';
-    if (/家長|服事團/.test(t)) return 'parents';
-    if (/成全聚會|外出相調成全/.test(t)) return 'perfecting';
-    if (/福音/.test(t)) return 'gospel';
-    if (/PSRP|錄影訓練/.test(t)) return 'training';
-    if (/特會|訓練|新生命之旅|海外相調/.test(t)) return 'conference';
-    return 'neutral';
-  }
-
   const HTML_ESCAPE_MAP = {
     '&': '&amp;',
     '<': '&lt;',
@@ -158,12 +129,6 @@
     return `${y}/${m}/${day} ${hh}:${mm}`;
   }
 
-  function parseLocalDate(dateStr) {
-    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr || ''));
-    if (!match) return null;
-    return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
-  }
-
   function formatLocalDateStr(dateObj) {
     const y = dateObj.getFullYear();
     const m = String(dateObj.getMonth() + 1).padStart(2, '0');
@@ -175,136 +140,17 @@
     return formatLocalDateStr(new Date());
   }
 
-  function buildWeeklySlotsFromRoutine(routineList) {
-    const slots = {};
-    if (!Array.isArray(routineList)) return slots;
-    routineList.forEach((item) => {
-      const d = String(item.day || '');
-      const text = [item.time, item.title].filter(Boolean).join(' ').trim();
-      if (!text) return;
-      const targets = [];
-      if (/主日|週日|星期日/.test(d)) targets.push(0);
-      else if (/週一|星期一/.test(d)) targets.push(1);
-      else if (/週二|星期二/.test(d)) targets.push(2);
-      else if (/週三.*五/.test(d)) targets.push(3, 4, 5);
-      else if (/週三|星期三/.test(d)) targets.push(3);
-      else if (/週四|星期四/.test(d)) targets.push(4);
-      else if (/週五|星期五/.test(d)) targets.push(5);
-      else if (/週六|星期六/.test(d)) targets.push(6);
-      else if (/平日/.test(d)) targets.push(1, 2, 3, 4, 5);
-      targets.forEach((idx) => {
-        if (!slots[idx]) slots[idx] = [];
-        slots[idx].push(text);
-      });
-    });
-    return slots;
-  }
-
-  /* ---------- 行事曆週次網格純計算（優先使用後端原表 grid，否則由 events 降級建表） ---------- */
+  /* ---------- 行事曆週次網格（單一後端 grid 契約） ---------- */
   function resolveCalendarGrid(data, audience) {
     const aud = audience === 'youth' ? 'youth' : 'staff';
     const nativeGrid = data && data.grid && data.grid[aud];
-    if (nativeGrid && Array.isArray(nativeGrid.weeks) && nativeGrid.weeks.length > 0) {
-      return {
-        weeklySlots: nativeGrid.weeklySlots || {},
-        legend: Array.isArray(nativeGrid.legend) && nativeGrid.legend.length > 0
-          ? nativeGrid.legend
-          : CALENDAR_DEFAULT_LEGEND[aud],
-        weeks: nativeGrid.weeks
-      };
+    if (!nativeGrid || !Array.isArray(nativeGrid.weeks)) {
+      return { weeklySlots: {}, legend: [], weeks: [] };
     }
-
-    // 舊版 GAS 快取或離線快照降級：由 flat events 自動建立七日週次網格
-    const allEvents = Array.isArray(data && data.events) ? data.events : [];
-    const filtered = allEvents
-      .filter((ev) => ev.audience === 'both' || ev.audience === aud)
-      .map((ev) => {
-        const s = parseLocalDate(ev.startDate);
-        const e = parseLocalDate(ev.endDate || ev.startDate);
-        return s && e ? { ...ev, _s: s, _e: e >= s ? e : s } : null;
-      })
-      .filter(Boolean)
-      .sort((a, b) => a._s - b._s || a.title.localeCompare(b.title, 'zh-Hant'));
-
-    const weeklySlots = aud === 'staff' ? buildWeeklySlotsFromRoutine(data && data.weeklyRoutine) : {};
-    if (!filtered.length) {
-      return { weeklySlots, legend: CALENDAR_DEFAULT_LEGEND[aud], weeks: [] };
-    }
-
-    const minDate = filtered[0]._s;
-    const maxDate = filtered.reduce((acc, ev) => (ev._e > acc ? ev._e : acc), filtered[0]._e);
-    const startSun = new Date(minDate.getFullYear(), minDate.getMonth(), minDate.getDate() - minDate.getDay());
-    const endSat = new Date(maxDate.getFullYear(), maxDate.getMonth(), maxDate.getDate() + (6 - maxDate.getDay()));
-
-    const weeks = [];
-    let nextWeekNum = null;
-    for (let cursor = new Date(startSun.getTime()); cursor <= endSat && weeks.length < 60; cursor.setDate(cursor.getDate() + 7)) {
-      const weekStart = new Date(cursor.getTime());
-      const weekEnd = new Date(cursor.getFullYear(), cursor.getMonth(), cursor.getDate() + 6);
-      const days = [];
-      for (let d = 0; d < 7; d += 1) {
-        const dt = new Date(weekStart.getFullYear(), weekStart.getMonth(), weekStart.getDate() + d);
-        days.push({
-          date: formatLocalDateStr(dt),
-          label: `${dt.getMonth() + 1}/${dt.getDate()}`,
-          holiday: false
-        });
-      }
-
-      const weekEvents = filtered.filter((ev) => ev._s <= weekEnd && ev._e >= weekStart);
-      let weekNum = '';
-      const labelEv = weekEvents.find((ev) => ev.weekLabel && ev._s >= weekStart);
-      if (labelEv) {
-        const m = /開學第(\d+)週/.exec(labelEv.weekLabel);
-        if (m) {
-          weekNum = m[1];
-          nextWeekNum = Number(m[1]) + 1;
-        } else {
-          weekNum = labelEv.weekLabel;
-        }
-      } else if (nextWeekNum !== null) {
-        weekNum = String(nextWeekNum);
-        nextWeekNum += 1;
-      }
-
-      const lanes = [];
-      const laneMasks = [];
-      weekEvents.forEach((ev) => {
-        const segStart = ev._s > weekStart ? ev._s : weekStart;
-        const segEnd = ev._e < weekEnd ? ev._e : weekEnd;
-        const col = Math.round((segStart.getTime() - weekStart.getTime()) / 86400000);
-        const endCol = Math.round((segEnd.getTime() - weekStart.getTime()) / 86400000);
-        const span = Math.max(1, Math.min(7 - col, endCol - col + 1));
-
-        let placed = -1;
-        for (let li = 0; li < lanes.length; li += 1) {
-          let free = true;
-          for (let c = col; c < col + span; c += 1) {
-            if (laneMasks[li][c]) { free = false; break; }
-          }
-          if (free) { placed = li; break; }
-        }
-        if (placed === -1) {
-          placed = lanes.length;
-          lanes.push([]);
-          laneMasks.push(new Array(7).fill(false));
-        }
-        for (let c = col; c < col + span; c += 1) laneMasks[placed][c] = true;
-        lanes[placed].push({
-          col,
-          span,
-          text: ev.title,
-          tone: classifyCalendarTone(ev.title)
-        });
-      });
-
-      weeks.push({ weekNum, days, lanes, schoolNote: '' });
-    }
-
     return {
-      weeklySlots,
-      legend: CALENDAR_DEFAULT_LEGEND[aud],
-      weeks
+      weeklySlots: nativeGrid.weeklySlots || {},
+      legend: Array.isArray(nativeGrid.legend) ? nativeGrid.legend : [],
+      weeks: nativeGrid.weeks
     };
   }
 
