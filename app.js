@@ -983,7 +983,7 @@
     const favItems = client.getFavoriteItems();
     const hotItems = bs.hotItems || [];
     const pinnedItems = [...(bs.pinned || [])].sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
-    const recentFiles = (bs.recentFiles || []).slice(0, 10);
+    const recentFiles = (bs.recentFiles || []).slice(0, 5);
     const rootFiles = bs.rootFiles || [];
     const syncLabel = isOffline
       ? '離線預覽（去識別化範例資料）'
@@ -1011,18 +1011,7 @@
       `;
     }
 
-    // ② 近期行事曆與每週固定服事
-    html += `
-      <section aria-labelledby="sec-cal-title">
-        <div class="section-header section-header--compact">
-          <h2 class="section-title" id="sec-cal-title">📅 近期行事曆與每週固定服事</h2>
-          <span class="section-subtitle">未來 30 天重點活動與學期時間軸</span>
-        </div>
-        <div id="home-calendar-mount"></div>
-      </section>
-    `;
-
-    // ③ 我的常用捷徑（手機強制雙欄 50% + 長標題智慧跑馬燈；無收藏時隱藏）
+    // ② 我的常用捷徑（手機強制雙欄 50% + 長標題智慧跑馬燈；無收藏時隱藏）
     if (favItems.length > 0) {
       html += `
         <section aria-labelledby="sec-fav-title">
@@ -1043,13 +1032,13 @@
       `;
     }
 
-    // ④ 🔥 大家最近常用（跨裝置高頻存取 Top 12）
+    // ③ 🔥 大家最近常用（跨裝置高頻存取 Top 12）
     if (hotItems.length > 0) {
       html += `
         <section aria-labelledby="sec-hot-title">
           <div class="section-header">
             <h2 class="section-title" id="sec-hot-title">🔥 大家最近常用</h2>
-            <span class="section-subtitle">近 30 天全體時間衰減熱門 Top 12</span>
+            <span class="section-subtitle">近 30 天點擊與更新熱度 Top 12</span>
           </div>
           <div class="hot-grid">
             ${hotItems.slice(0, 12).map((item, idx) => `
@@ -1061,7 +1050,7 @@
                     <span class="hot-path">${escapeHtml(item.path || '根目錄')}</span>
                   </div>
                 </div>
-                <span class="hot-score" title="近 30 天加權熱度">${Number(item.score || 0).toFixed(1)}</span>
+                <span class="hot-score" title="近 30 天熱度（點擊 ${item.clicks || 0} 次・更新 ${item.edits || 0} 次）">${Number(item.score || 0).toFixed(1)}</span>
               </a>
             `).join('')}
           </div>
@@ -1069,7 +1058,7 @@
       `;
     }
 
-    // ⑤ 📌 管理者置頂焦點（無置頂時完全隱藏不留白）
+    // ④ 📌 管理者置頂焦點（無置頂時完全隱藏不留白）
     if (pinnedItems.length > 0) {
       html += `
         <section aria-labelledby="sec-pinned-title">
@@ -1091,13 +1080,28 @@
       `;
     }
 
-    // ⑥ 🆕 雲端最近更新 Top 10
+    // ⑤ 📄 總覽核心檔案（根資料夾最外層檔案）
+    if (rootFiles.length > 0) {
+      html += `
+        <section aria-labelledby="sec-root-title">
+          <div class="section-header">
+            <h2 class="section-title" id="sec-root-title">📄 總覽核心檔案</h2>
+            <span class="section-subtitle">雲端最外層共 ${rootFiles.length} 份核心文件</span>
+          </div>
+          <div class="resource-grid">
+            ${rootFiles.map(item => renderResourceCardHtml(item, { showPath: false })).join('')}
+          </div>
+        </section>
+      `;
+    }
+
+    // ⑥ 🆕 雲端最近更新 Top 5
     if (recentFiles.length > 0) {
       html += `
         <section aria-labelledby="sec-recent-title">
           <div class="section-header">
             <h2 class="section-title" id="sec-recent-title">🆕 雲端最近更新</h2>
-            <span class="section-subtitle">依最後異動時間排序（前 10 筆）</span>
+            <span class="section-subtitle">依最後異動時間排序（前 5 筆）</span>
           </div>
           <div class="recent-list">
             ${recentFiles.map(item => `
@@ -1116,20 +1120,16 @@
       `;
     }
 
-    // ⑦ 📄 總覽核心檔案（根資料夾最外層檔案）
-    if (rootFiles.length > 0) {
-      html += `
-        <section aria-labelledby="sec-root-title">
-          <div class="section-header">
-            <h2 class="section-title" id="sec-root-title">📄 總覽核心檔案</h2>
-            <span class="section-subtitle">雲端最外層共 ${rootFiles.length} 份核心文件</span>
-          </div>
-          <div class="resource-grid">
-            ${rootFiles.map(item => renderResourceCardHtml(item, { showPath: false })).join('')}
-          </div>
-        </section>
-      `;
-    }
+    // ⑦ 📅 近期行事曆與每週固定服事
+    html += `
+      <section aria-labelledby="sec-cal-title">
+        <div class="section-header section-header--compact">
+          <h2 class="section-title" id="sec-cal-title">📅 青少年行事曆</h2>
+          <span class="section-subtitle">每週固定服事與學期七日行事曆</span>
+        </div>
+        <div id="home-calendar-mount"></div>
+      </section>
+    `;
 
     container.innerHTML = html;
 
