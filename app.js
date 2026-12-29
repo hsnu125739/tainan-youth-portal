@@ -1,7 +1,7 @@
 /**
  * 臺南市召會青少年服事入口網站 — 核心 SPA 路由與 GAS API 客戶端
  */
-(function () {
+(function (root) {
   'use strict';
 
   const STORAGE_KEYS = {
@@ -37,19 +37,470 @@
 
   const ALBUM_FOLDER_NAME = '相簿';
 
+  function getTypeIcon(type) {
+    return (TYPE_META[type] || TYPE_META.other).icon;
+  }
+
+  function getFilterGroup(type) {
+    return (TYPE_META[type] || TYPE_META.other).group;
+  }
+
+  function leadingNumber(name) {
+    const m = String(name || '').trim().match(/^(\d+)/);
+    return m ? Number(m[1]) : null;
+  }
+
+  function compareNodeNames(a, b) {
+    const aName = String((a && a.name) || '').trim();
+    const bName = String((b && b.name) || '').trim();
+    const na = leadingNumber(aName);
+    const nb = leadingNumber(bName);
+    const aIsYear = na !== null && na >= 2000 && na <= 2099;
+    const bIsYear = nb !== null && nb >= 2000 && nb <= 2099;
+    if (aIsYear && bIsYear && na !== nb) return nb - na;
+    if (na !== null && nb !== null && na !== nb) return na - nb;
+    if (na !== null && nb === null) return -1;
+    if (na === null && nb !== null) return 1;
+    return aName.localeCompare(bName, 'zh-Hant', { numeric: true });
+  }
+
+  function parseRouteFromHash(rawHashInput) {
+    let rawHash = '#';
+    try {
+      rawHash = decodeURIComponent(rawHashInput || '#');
+    } catch (e) {
+      rawHash = '#';
+    }
+    if (rawHash === '#favorites') {
+      return { type: 'favorites', folderId: '', tab: 'files' };
+    }
+    if (rawHash.startsWith('#drive/')) {
+      const parts = rawHash.slice('#drive/'.length).split('/').filter(Boolean);
+      const folderId = parts[0] || '';
+      const tab = parts[1] === 'dashboard' ? 'dashboard' : 'files';
+      return folderId
+        ? { type: 'folder', folderId, tab }
+        : { type: 'home', folderId: '', tab: 'files' };
+    }
+    return { type: 'home', folderId: '', tab: 'files' };
+  }
+
+  function sanitizeUrl(raw) {
+    if (!raw || typeof raw !== 'string') return '#';
+    try {
+      const parsed = new URL(raw);
+      return (parsed.protocol === 'https:' || parsed.protocol === 'http:') ? parsed.href : '#';
+    } catch (e) {
+      return '#';
+    }
+  }
+
+  function createBrowserStorageAdapter() {
+    return {
+      getItem: (key) => { try { return localStorage.getItem(key); } catch (e) { return null; } },
+      setItem: (key, val) => { try { localStorage.setItem(key, val); } catch (e) { /* ignore */ } },
+      removeItem: (key) => { try { localStorage.removeItem(key); } catch (e) { /* ignore */ } },
+      keys: () => {
+        try {
+          const out = [];
+          for (let i = 0; i < localStorage.length; i += 1) {
+            const k = localStorage.key(i);
+            if (k) out.push(k);
+          }
+          return out;
+        } catch (e) {
+          return [];
+        }
+      }
+    };
+  }
+
+  /**
+   * 深層前端客戶端與目錄查詢模組（透過 fetchImpl / storage 窄接縫隔離瀏覽器環境，便於測試）。
+   */
+  function createPortalClient(opts) {
+    const cfg = opts || {};
+    const apiUrl = String(cfg.apiUrl || '').trim();
+    const isOffline = apiUrl === '';
+    const storage = cfg.storage || createBrowserStorageAdapter();
+    const fetchImpl = cfg.fetchImpl || ((url, init) => fetch(url, init));
+    const onUnauthorized = typeof cfg.onUnauthorized === 'function' ? cfg.onUnauthorized : () => {};
+
+    function readJson(key, fallback) {
+      const raw = storage.getItem(key);
+      if (!raw) return fallback;
+      try { return JSON.parse(raw); } catch (e) { return fallback; }
+    }
+    function writeJson(key, val) {
+      try { storage.setItem(key, JSON.stringify(val)); } catch (e) { /* ignore */ }
+    }
+
+    let token = storage.getItem(STORAGE_KEYS.TOKEN) || '';
+    let bootstrap = null;
+    const nodeIndex = new Map();
+    let allItems = [];
+    const favorites = Array.isArray(readJson(STORAGE_KEYS.FAVORITES, []))
+      ? readJson(STORAGE_KEYS.FAVORITES, [])
+      : [];
+    let activeDashReqId = 0;
+
+    function rebuildNodeIndex() {
+      nodeIndex.clear();
+      allItems = [];
+
+      const rootFiles = bootstrap?.rootFiles || [];
+      rootFiles.forEach(file => {
+        const entry = {
+          node: { ...file, isArchive: false },
+          parentId: null,
+          ancestors: [],
+          isAlbumChild: false,
+          inArchive: false
+        };
+        nodeIndex.set(file.id, entry);
+        allItems.push(entry);
+      });
+
+      const walk = (nodes, parentId, ancestors, parentIsAlbum, parentInArchive) => {
+        (nodes || []).forEach(node => {
+          const inArchive = Boolean(parentInArchive || node.isArchive);
+          const entry = {
+            node,
+            parentId,
+            ancestors,
+            isAlbumChild: parentIsAlbum,
+            inArchive
+          };
+          nodeIndex.set(node.id, entry);
+          allItems.push(entry);
+
+          if (node.type === 'folder' && Array.isArray(node.children) && node.children.length > 0) {
+            const isAlbumRoot = node.name === ALBUM_FOLDER_NAME;
+            walk(node.children, node.id, [...ancestors, node], isAlbumRoot, inArchive);
+          }
+        });
+      };
+
+      walk(bootstrap?.tree || [], null, [], false, false);
+    }
+
+    function applyBootstrap(data, options) {
+      if (!data) return;
+      bootstrap = data;
+      if (!options || options.persist !== false) {
+        writeJson(STORAGE_KEYS.CACHE_BOOTSTRAP, data);
+      }
+      rebuildNodeIndex();
+    }
+
+    function clearDashboardCaches() {
+      storage.keys()
+        .filter(k => k.startsWith(STORAGE_KEYS.CACHE_DASH_PREFIX))
+        .forEach(k => storage.removeItem(k));
+    }
+
+    function clearAllCaches() {
+      storage.removeItem(STORAGE_KEYS.CACHE_BOOTSTRAP);
+      clearDashboardCaches();
+    }
+
+    function handleAuthExpired() {
+      storage.removeItem(STORAGE_KEYS.TOKEN);
+      storage.removeItem(STORAGE_KEYS.CACHE_BOOTSTRAP);
+      token = '';
+      onUnauthorized();
+    }
+
+    // 單一 HTTP 請求管道：整合 URL 組裝、逾時控制、狀態碼檢查與 UNAUTHORIZED 處理
+    async function request(method, action, reqOpts) {
+      const o = reqOpts || {};
+      const reqToken = o.tokenOverride !== undefined ? o.tokenOverride : token;
+      const url = new URL(apiUrl);
+      url.searchParams.set('action', action);
+
+      const fetchOpts = { method };
+      if (method === 'GET') {
+        url.searchParams.set('token', reqToken);
+        if (o.params) {
+          Object.entries(o.params).forEach(([k, v]) => {
+            if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, String(v));
+          });
+        }
+      } else {
+        fetchOpts.headers = { 'Content-Type': 'text/plain;charset=utf-8' };
+        fetchOpts.body = JSON.stringify({ token: reqToken, ...(o.body || {}) });
+        if (o.keepalive) fetchOpts.keepalive = true;
+      }
+
+      const timeoutMs = o.timeoutMs || 30000;
+      if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+        fetchOpts.signal = AbortSignal.timeout(timeoutMs);
+      }
+
+      let res;
+      try {
+        res = await fetchImpl(url.toString(), fetchOpts);
+      } catch (err) {
+        if (err && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+          throw new Error('連線逾時，請確認網路狀態後重試');
+        }
+        throw err;
+      }
+
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      if (!json.ok) {
+        if (json.error === 'UNAUTHORIZED' && o.handleAuth !== false) {
+          handleAuthExpired();
+        }
+        const err = new Error(json.message || json.error || 'API 錯誤');
+        err.code = json.error;
+        throw err;
+      }
+      return json;
+    }
+
+    async function fetchBootstrap(options) {
+      const data = await request('GET', 'bootstrap', { timeoutMs: options && options.timeoutMs });
+      applyBootstrap(data, { persist: true });
+      return data;
+    }
+
+    async function login(passcode) {
+      const data = await request('GET', 'bootstrap', {
+        tokenOverride: passcode,
+        handleAuth: false
+      });
+      token = passcode;
+      storage.setItem(STORAGE_KEYS.TOKEN, passcode);
+      applyBootstrap(data, { persist: true });
+      return data;
+    }
+
+    function logout() {
+      storage.removeItem(STORAGE_KEYS.TOKEN);
+      clearAllCaches();
+      token = '';
+    }
+
+    function trackFileAccess(item) {
+      if (!item || !item.id || isOffline || !token) return;
+      request('POST', 'track', {
+        body: {
+          fileId: item.id,
+          fileName: item.name || '',
+          path: item.path || ''
+        },
+        keepalive: true
+      }).catch(() => {
+        // 非同步追蹤失敗不影響使用者開啟檔案
+      });
+    }
+
+    async function sync(onProgress) {
+      const report = typeof onProgress === 'function' ? onProgress : () => {};
+      report('同步目錄中 (1/2)…');
+      const treeResult = await request('POST', 'sync', {
+        body: { scope: 'tree' },
+        timeoutMs: 180000
+      });
+
+      let dashError = null;
+      // 若後端為新版拆分 GAS，接續執行第 2 階段更新儀表板快取；舊版 GAS 已於單次請求完成全部同步
+      if (treeResult.scope === 'tree') {
+        report('更新報表中 (2/2)…');
+        try {
+          await request('POST', 'sync', {
+            body: { scope: 'dashboards' },
+            timeoutMs: 180000
+          });
+        } catch (err) {
+          if (err.code === 'UNAUTHORIZED') throw err;
+          dashError = err;
+        }
+      }
+
+      report('載入最新資料…');
+      clearDashboardCaches();
+      await fetchBootstrap({ timeoutMs: 60000 });
+      return {
+        folderCount: treeResult.folderCount,
+        fileCount: treeResult.fileCount,
+        dashError
+      };
+    }
+
+    async function loadDashboard(moduleId, hooks) {
+      const reqId = ++activeDashReqId;
+      const onCached = hooks && typeof hooks.onCached === 'function' ? hooks.onCached : null;
+
+      if (isOffline) {
+        const offlineRes = cfg.offlineDashboards && cfg.offlineDashboards[moduleId];
+        return offlineRes
+          ? { status: 'ok', data: offlineRes }
+          : { status: 'offline-missing', data: null };
+      }
+
+      const cacheKey = STORAGE_KEYS.CACHE_DASH_PREFIX + moduleId;
+      const cached = readJson(cacheKey, null);
+      if (cached && cached.ok) {
+        if (onCached) onCached(cached);
+      } else if (hooks && typeof hooks.onLoading === 'function') {
+        hooks.onLoading();
+      }
+
+      try {
+        const res = await request('GET', 'dashboard', { params: { module: moduleId } });
+        writeJson(cacheKey, res);
+        if (reqId !== activeDashReqId) return { status: 'stale', data: null };
+        return { status: 'ok', data: res };
+      } catch (err) {
+        if (reqId !== activeDashReqId) return { status: 'stale', data: null };
+        if (err.code === 'UNAUTHORIZED') return { status: 'unauthorized', data: null, error: err };
+        if (cached && cached.ok) return { status: 'cached-fallback', data: cached, error: err };
+        throw err;
+      }
+    }
+
+    function findFileById(id) {
+      const entry = nodeIndex.get(id);
+      if (entry && entry.node.type !== 'folder') return entry.node;
+      return (bootstrap?.pinned || []).find(p => p.id === id)
+        || (bootstrap?.hotItems || []).find(h => h.id === id)
+        || (bootstrap?.recentFiles || []).find(r => r.id === id)
+        || null;
+    }
+
+    function getFavoriteItems() {
+      const out = [];
+      const seen = new Set();
+      favorites.forEach(id => {
+        if (seen.has(id)) return;
+        const item = findFileById(id);
+        if (item) {
+          seen.add(id);
+          out.push(item);
+        }
+      });
+      return out;
+    }
+
+    function toggleFavorite(fileId) {
+      const idx = favorites.indexOf(fileId);
+      let added;
+      if (idx === -1) {
+        favorites.push(fileId);
+        added = true;
+      } else {
+        favorites.splice(idx, 1);
+        added = false;
+      }
+      writeJson(STORAGE_KEYS.FAVORITES, favorites);
+      return added;
+    }
+
+    function getSidebarGroups() {
+      const topFolders = bootstrap?.tree || [];
+      return {
+        numbered: topFolders.filter(f => /^\d/.test(f.name)).sort(compareNodeNames),
+        others: topFolders.filter(f => !/^\d/.test(f.name))
+      };
+    }
+
+    function getFolderItems(folderId, viewOpts) {
+      const entry = nodeIndex.get(folderId);
+      if (!entry || entry.node.type !== 'folder') return null;
+      const o = viewOpts || {};
+      const rawChildren = entry.node.children || [];
+      const archiveFolderCount = rawChildren.filter(c => c.type === 'folder' && c.isArchive).length;
+
+      const visible = rawChildren.filter(c => {
+        if (c.type === 'folder' && c.isArchive && !o.showArchive && !entry.inArchive) return false;
+        if (!o.filterType || o.filterType === 'all') return true;
+        return getFilterGroup(c.type) === o.filterType;
+      });
+
+      const comparator = o.sortBy === 'modified'
+        ? (a, b) => new Date(b.modifiedTime || 0) - new Date(a.modifiedTime || 0)
+        : compareNodeNames;
+
+      return {
+        entry,
+        archiveFolderCount,
+        folders: visible.filter(c => c.type === 'folder').sort(comparator),
+        files: visible.filter(c => c.type !== 'folder').sort(comparator)
+      };
+    }
+
+    function search(query, filterType) {
+      const q = String(query || '').trim().toLowerCase();
+      const type = filterType || 'all';
+      const matches = allItems.filter(entry => {
+        const node = entry.node;
+        if (type !== 'all' && getFilterGroup(node.type) !== type) return false;
+        if (!q) return true;
+        return (
+          (node.name || '').toLowerCase().includes(q) ||
+          (node.path || '').toLowerCase().includes(q)
+        );
+      });
+      return q ? matches.slice(0, 60) : matches.filter(e => e.node.type !== 'folder').slice(0, 12);
+    }
+
+    return {
+      isOffline,
+      getToken: () => token,
+      getBootstrap: () => bootstrap,
+      getCachedBootstrap: () => readJson(STORAGE_KEYS.CACHE_BOOTSTRAP, null),
+      getNodeEntry: (id) => nodeIndex.get(id) || null,
+      getFavorites: () => favorites,
+      isFavorite: (id) => favorites.includes(id),
+      applyBootstrap,
+      fetchBootstrap,
+      login,
+      logout,
+      clearDashboardCaches,
+      clearAllCaches,
+      sync,
+      loadDashboard,
+      trackFileAccess,
+      findFileById,
+      getFavoriteItems,
+      toggleFavorite,
+      getSidebarGroups,
+      getFolderItems,
+      search
+    };
+  }
+
+  // Node 測試環境匯出核心模組（瀏覽器不執行 DOM 綁定外之匯出）
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = {
+      STORAGE_KEYS,
+      createPortalClient,
+      parseRouteFromHash,
+      compareNodeNames,
+      sanitizeUrl
+    };
+  }
+
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return;
+  }
+
   const config = window.PORTAL_CONFIG || { apiUrl: '', siteTitle: '臺南市召會青少年服事入口網站' };
-  const isOffline = !config.apiUrl || config.apiUrl.trim() === '';
+  const client = createPortalClient({
+    apiUrl: config.apiUrl,
+    offlineBootstrap: config.offlineBootstrap,
+    offlineDashboards: config.offlineDashboards,
+    onUnauthorized: () => openPasscodeDialog('通行碼已變更或失效，請重新輸入。')
+  });
+  const isOffline = client.isOffline;
 
   const state = {
-    token: safeStorageGet(STORAGE_KEYS.TOKEN) || '',
-    bootstrap: null,
-    nodeIndex: new Map(), // id -> { node, parentId, ancestors, isAlbumChild, inArchive }
-    allItems: [],         // 展開後的全樹節點（含 rootFiles 與封存資料夾）供搜尋與收藏查找
     route: { type: 'home', folderId: '', tab: 'files' },
-    favorites: readJsonStorage(STORAGE_KEYS.FAVORITES, []),
     folderView: { filterType: 'all', sortBy: 'name', showArchive: false },
     searchState: { query: '', type: 'all', results: [], selectedIdx: 0 },
-    activeDashReqId: 0,
     mediaQueryDark: window.matchMedia('(prefers-color-scheme: dark)'),
     resizeTimer: null
   };
@@ -69,7 +520,7 @@
     restoreSidebarCollapse();
 
     window.addEventListener('hashchange', handleRoute);
-    parseRouteFromHash();
+    state.route = parseRouteFromHash(window.location.hash);
 
     if (isOffline) {
       updateOfflineIndicators(true);
@@ -79,13 +530,13 @@
 
     updateOfflineIndicators(false);
 
-    if (!state.token) {
+    if (!client.getToken()) {
       openPasscodeDialog();
       return;
     }
 
     // stale-while-revalidate：先渲染本機快取，再背景同步
-    const cached = readJsonStorage(STORAGE_KEYS.CACHE_BOOTSTRAP, null);
+    const cached = client.getCachedBootstrap();
     if (cached && cached.ok) {
       applyBootstrap(cached, { persist: false });
     } else {
@@ -96,11 +547,7 @@
 
   function applyBootstrap(data, options) {
     if (!data) return;
-    state.bootstrap = data;
-    if (!options || options.persist !== false) {
-      writeJsonStorage(STORAGE_KEYS.CACHE_BOOTSTRAP, data);
-    }
-    rebuildNodeIndex();
+    client.applyBootstrap(data, options);
     renderSidebar();
     renderSidebarFooter();
     renderBreadcrumbs();
@@ -108,122 +555,16 @@
     updateMobileNavState();
   }
 
-  function rebuildNodeIndex() {
-    state.nodeIndex.clear();
-    state.allItems = [];
-
-    const rootFiles = state.bootstrap?.rootFiles || [];
-    rootFiles.forEach(file => {
-      const entry = {
-        node: { ...file, isArchive: false },
-        parentId: null,
-        ancestors: [],
-        isAlbumChild: false,
-        inArchive: false
-      };
-      state.nodeIndex.set(file.id, entry);
-      state.allItems.push(entry);
-    });
-
-    const walk = (nodes, parentId, ancestors, parentIsAlbum, parentInArchive) => {
-      (nodes || []).forEach(node => {
-        const inArchive = Boolean(parentInArchive || node.isArchive);
-        const entry = {
-          node,
-          parentId,
-          ancestors,
-          isAlbumChild: parentIsAlbum,
-          inArchive
-        };
-        state.nodeIndex.set(node.id, entry);
-        state.allItems.push(entry);
-
-        if (node.type === 'folder' && Array.isArray(node.children) && node.children.length > 0) {
-          const isAlbumRoot = node.name === ALBUM_FOLDER_NAME;
-          walk(node.children, node.id, [...ancestors, node], isAlbumRoot, inArchive);
-        }
-      });
-    };
-
-    walk(state.bootstrap?.tree || [], null, [], false, false);
-  }
-
-  /* ========================================================================
-     2. GAS API 客戶端（POST 採 text/plain 避開 CORS preflight）
-     ======================================================================== */
-
-  async function fetchWithTimeout(url, options) {
-    const fetchOpts = { ...(options || {}) };
-    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-      fetchOpts.signal = AbortSignal.timeout(30000);
-    }
-    try {
-      return await fetch(url, fetchOpts);
-    } catch (err) {
-      if (err && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
-        throw new Error('連線逾時，請確認網路狀態後重試');
-      }
-      throw err;
-    }
-  }
-
-  async function apiGet(action, params) {
-    const url = new URL(config.apiUrl);
-    url.searchParams.set('action', action);
-    url.searchParams.set('token', state.token);
-    if (params) {
-      Object.entries(params).forEach(([k, v]) => {
-        if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, String(v));
-      });
-    }
-
-    const res = await fetchWithTimeout(url.toString(), { method: 'GET' });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const json = await res.json();
-    if (!json.ok) {
-      if (json.error === 'UNAUTHORIZED') {
-        handleUnauthorized();
-      }
-      const err = new Error(json.message || json.error || 'API 錯誤');
-      err.code = json.error;
-      throw err;
-    }
-    return json;
-  }
-
-  async function apiPost(action, payload, options) {
-    const url = new URL(config.apiUrl);
-    url.searchParams.set('action', action);
-
-    const res = await fetchWithTimeout(url.toString(), {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ token: state.token, ...(payload || {}) }),
-      keepalive: Boolean(options && options.keepalive)
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const json = await res.json();
-    if (!json.ok) {
-      if (json.error === 'UNAUTHORIZED') {
-        handleUnauthorized();
-      }
-      const err = new Error(json.message || json.error || 'API 錯誤');
-      err.code = json.error;
-      throw err;
-    }
-    return json;
-  }
-
   async function fetchBootstrap(options) {
     try {
-      const data = await apiGet('bootstrap');
-      applyBootstrap(data, { persist: true });
+      const data = await client.fetchBootstrap({ timeoutMs: options && options.timeoutMs });
+      applyBootstrap(data, { persist: false });
       if (options && options.notify) {
         showToast('已更新至最新雲端資料');
       }
     } catch (err) {
       if (err.code === 'UNAUTHORIZED') return;
-      if (!state.bootstrap) {
+      if (!client.getBootstrap()) {
         renderFatalError('無法載入雲端資料', err.message, () => fetchBootstrap({ notify: true }));
       } else if (!options || !options.silent) {
         showToast(`背景同步失敗：${err.message}`);
@@ -240,59 +581,22 @@
     submitBtn.disabled = true;
     submitBtn.textContent = '驗證中…';
 
-    const prevToken = state.token;
-    state.token = passcode;
-
     try {
-      const url = new URL(config.apiUrl);
-      url.searchParams.set('action', 'bootstrap');
-      url.searchParams.set('token', passcode);
-      const res = await fetchWithTimeout(url.toString(), { method: 'GET' });
-      if (!res.ok) throw new Error(`伺服器回應異常 (${res.status})`);
-      const json = await res.json();
-      if (!json.ok) {
-        state.token = prevToken;
-        errEl.textContent = json.error === 'UNAUTHORIZED' ? '通行碼錯誤，請重新輸入。' : (json.message || '驗證失敗，請稍後再試。');
-        errEl.hidden = false;
-        input.select();
-        return;
-      }
-
-      safeStorageSet(STORAGE_KEYS.TOKEN, passcode);
+      const data = await client.login(passcode);
       document.getElementById('passcode-dialog').close();
       input.value = '';
-      applyBootstrap(json, { persist: true });
+      applyBootstrap(data, { persist: false });
       showToast('驗證成功，歡迎使用青少年服事入口網站');
     } catch (err) {
-      state.token = prevToken;
-      errEl.textContent = `連線失敗：${err.message}`;
+      errEl.textContent = err.code === 'UNAUTHORIZED'
+        ? '通行碼錯誤，請重新輸入。'
+        : `連線失敗：${err.message}`;
       errEl.hidden = false;
+      if (err.code === 'UNAUTHORIZED') input.select();
     } finally {
       submitBtn.disabled = false;
       submitBtn.textContent = '驗證並進入入口網站';
     }
-  }
-
-  function handleUnauthorized() {
-    safeStorageRemove(STORAGE_KEYS.TOKEN);
-    safeStorageRemove(STORAGE_KEYS.CACHE_BOOTSTRAP);
-    state.token = '';
-    openPasscodeDialog('通行碼已變更或失效，請重新輸入。');
-  }
-
-  function trackFileAccess(item) {
-    if (!item || !item.id || isOffline || !state.token) return;
-    apiPost(
-      'track',
-      {
-        fileId: item.id,
-        fileName: item.name || '',
-        path: item.path || ''
-      },
-      { keepalive: true }
-    ).catch(() => {
-      // 非同步追蹤失敗不影響使用者開啟檔案
-    });
   }
 
   async function manualSync() {
@@ -301,16 +605,18 @@
       return;
     }
     const syncBtn = document.getElementById('settings-sync-btn');
-    if (syncBtn) {
-      syncBtn.disabled = true;
-      syncBtn.textContent = '同步中…';
-    }
+    if (syncBtn) syncBtn.disabled = true;
     try {
-      const result = await apiPost('sync');
-      clearDashboardCaches();
-      await fetchBootstrap({ silent: true });
+      const result = await client.sync(label => {
+        if (syncBtn) syncBtn.textContent = label;
+      });
+      applyBootstrap(client.getBootstrap(), { persist: false });
       renderSettingsStatus();
-      showToast(`同步完成：${result.folderCount} 個資料夾、${result.fileCount} 個檔案`);
+      if (result.dashError) {
+        showToast(`目錄已更新（${result.folderCount} 資料夾／${result.fileCount} 檔案），但報表更新失敗：${result.dashError.message}`);
+      } else {
+        showToast(`同步完成：${result.folderCount} 個資料夾、${result.fileCount} 個檔案`);
+      }
     } catch (err) {
       if (err.code !== 'UNAUTHORIZED') {
         showToast(`同步失敗：${err.message}`);
@@ -323,47 +629,13 @@
     }
   }
 
-  function clearDashboardCaches() {
-    try {
-      const keysToRemove = [];
-      for (let i = 0; i < localStorage.length; i++) {
-        const k = localStorage.key(i);
-        if (k && k.startsWith(STORAGE_KEYS.CACHE_DASH_PREFIX)) keysToRemove.push(k);
-      }
-      keysToRemove.forEach(k => localStorage.removeItem(k));
-    } catch (e) {
-      // ignore
-    }
-  }
-
   /* ========================================================================
      3. 路由解析與導航
      ======================================================================== */
 
-  function parseRouteFromHash() {
-    let rawHash = '#';
-    try {
-      rawHash = decodeURIComponent(window.location.hash || '#');
-    } catch (e) {
-      rawHash = '#';
-    }
-    if (rawHash === '#favorites') {
-      state.route = { type: 'favorites', folderId: '', tab: 'files' };
-    } else if (rawHash.startsWith('#drive/')) {
-      const parts = rawHash.slice('#drive/'.length).split('/').filter(Boolean);
-      const folderId = parts[0] || '';
-      const tab = parts[1] === 'dashboard' ? 'dashboard' : 'files';
-      state.route = folderId
-        ? { type: 'folder', folderId, tab }
-        : { type: 'home', folderId: '', tab: 'files' };
-    } else {
-      state.route = { type: 'home', folderId: '', tab: 'files' };
-    }
-  }
-
   function handleRoute() {
     const prevFolderId = state.route.folderId;
-    parseRouteFromHash();
+    state.route = parseRouteFromHash(window.location.hash);
     if (prevFolderId !== state.route.folderId) {
       state.folderView.filterType = 'all';
     }
@@ -393,18 +665,14 @@
     if (!container) return;
 
     const { type, folderId } = state.route;
-    const activeEntry = folderId ? state.nodeIndex.get(folderId) : null;
+    const activeEntry = folderId ? client.getNodeEntry(folderId) : null;
     const expandedIds = new Set();
     if (activeEntry) {
       activeEntry.ancestors.forEach(a => expandedIds.add(a.id));
       expandedIds.add(activeEntry.node.id);
     }
 
-    const topFolders = state.bootstrap?.tree || [];
-    const numbered = topFolders
-      .filter(f => /^\d/.test(f.name))
-      .sort((a, b) => parseInt(a.name, 10) - parseInt(b.name, 10));
-    const others = topFolders.filter(f => !/^\d/.test(f.name));
+    const { numbered, others } = client.getSidebarGroups();
 
     let html = `
       <button type="button" class="tree-item ${type === 'home' ? 'active' : ''}" data-nav="#">
@@ -418,7 +686,7 @@
           <span class="tree-item-icon" aria-hidden="true">⭐</span>
           <span class="tree-item-text">常用收藏</span>
         </span>
-        <span class="tree-meta"><span class="tree-badge">${state.favorites.length}</span></span>
+        <span class="tree-meta"><span class="tree-badge">${client.getFavorites().length}</span></span>
       </button>
     `;
 
@@ -432,25 +700,6 @@
     }
 
     container.innerHTML = html;
-  }
-
-  function leadingNumber(name) {
-    const m = String(name || '').trim().match(/^(\d+)/);
-    return m ? Number(m[1]) : null;
-  }
-
-  function compareNodeNames(a, b) {
-    const aName = String((a && a.name) || '').trim();
-    const bName = String((b && b.name) || '').trim();
-    const na = leadingNumber(aName);
-    const nb = leadingNumber(bName);
-    const aIsYear = na !== null && na >= 2000 && na <= 2099;
-    const bIsYear = nb !== null && nb >= 2000 && nb <= 2099;
-    if (aIsYear && bIsYear && na !== nb) return nb - na;
-    if (na !== null && nb !== null && na !== nb) return na - nb;
-    if (na !== null && nb === null) return -1;
-    if (na === null && nb !== null) return 1;
-    return aName.localeCompare(bName, 'zh-Hant', { numeric: true });
   }
 
   function renderSidebarNode(node, expandedIds, activeFolderId, depth) {
@@ -495,7 +744,7 @@
       el.textContent = '離線預覽模式（去識別化範例）';
       return;
     }
-    const ts = state.bootstrap?.lastSyncedAt;
+    const ts = client.getBootstrap()?.lastSyncedAt;
     el.textContent = ts ? `上次同步：${formatRelativeTime(ts)}` : '尚未同步';
   }
 
@@ -512,7 +761,7 @@
       parts.push(`<span class="breadcrumb-separator" aria-hidden="true">/</span>`);
       parts.push(`<span class="breadcrumb-item current" aria-current="page">⭐ 我的常用收藏</span>`);
     } else if (type === 'folder') {
-      const entry = state.nodeIndex.get(folderId);
+      const entry = client.getNodeEntry(folderId);
       if (entry) {
         entry.ancestors.forEach(anc => {
           parts.push(`<span class="breadcrumb-separator" aria-hidden="true">/</span>`);
@@ -538,7 +787,7 @@
 
   function renderCurrentView() {
     const main = document.getElementById('view-content');
-    if (!main || !state.bootstrap) return;
+    if (!main || !client.getBootstrap()) return;
 
     const { type, folderId, tab } = state.route;
     if (type === 'home') {
@@ -580,8 +829,8 @@
   }
 
   function renderHomeView(container) {
-    const bs = state.bootstrap;
-    const favItems = getFavoriteItems();
+    const bs = client.getBootstrap();
+    const favItems = client.getFavoriteItems();
     const hotItems = bs.hotItems || [];
     const pinnedItems = [...(bs.pinned || [])].sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
     const recentFiles = (bs.recentFiles || []).slice(0, 10);
@@ -753,8 +1002,8 @@
      ======================================================================== */
 
   function renderFolderView(container, folderId, tab) {
-    const entry = state.nodeIndex.get(folderId);
-    if (!entry || entry.node.type !== 'folder') {
+    const folderData = client.getFolderItems(folderId, state.folderView);
+    if (!folderData) {
       container.innerHTML = `
         <div class="empty-state">
           <div class="empty-state-icon" aria-hidden="true">📂</div>
@@ -766,6 +1015,7 @@
       return;
     }
 
+    const { entry, archiveFolderCount, folders: sortedFolders, files: sortedFiles } = folderData;
     const folder = entry.node;
     const isAlbumRoot = folder.name === ALBUM_FOLDER_NAME;
     const dashMod = getDashboardModule(folder);
@@ -807,28 +1057,6 @@
     }
 
     html += `<div id="folder-tabpanel" ${dashMod ? 'role="tabpanel" aria-labelledby="tab-files"' : ''}>`;
-
-    // 資料夾與檔案瀏覽模式
-    const rawChildren = folder.children || [];
-    const archiveFolderCount = rawChildren.filter(c => c.type === 'folder' && c.isArchive).length;
-
-    // 類型篩選
-    let visibleChildren = rawChildren.filter(c => {
-      if (c.type === 'folder' && c.isArchive && !state.folderView.showArchive && !entry.inArchive) {
-        return false;
-      }
-      if (state.folderView.filterType === 'all') return true;
-      return getFilterGroup(c.type) === state.folderView.filterType;
-    });
-
-    // 排序
-    const sortedFolders = visibleChildren.filter(c => c.type === 'folder');
-    const sortedFiles = visibleChildren.filter(c => c.type !== 'folder');
-    const comparator = state.folderView.sortBy === 'modified'
-      ? (a, b) => new Date(b.modifiedTime || 0) - new Date(a.modifiedTime || 0)
-      : compareNodeNames;
-    sortedFolders.sort(comparator);
-    sortedFiles.sort(comparator);
 
     // 工具列（非相簿精簡瀏覽或含篩選/封存時顯示）
     html += `
@@ -949,44 +1177,31 @@
     const mount = document.getElementById('sub-dashboard-mount');
     if (!mount || !window.PortalDashboard) return;
 
-    const reqId = ++state.activeDashReqId;
     const retry = () => loadAndRenderSubDashboard(moduleId);
 
-    if (isOffline) {
-      const offlineRes = config.offlineDashboards && config.offlineDashboards[moduleId];
-      if (offlineRes) {
-        window.PortalDashboard.renderSubDashboard(mount, moduleId, offlineRes, { onRetry: retry });
-      } else {
-        window.PortalDashboard.renderError(mount, '離線預覽快照不包含此儀表板資料。', retry);
-      }
-      return;
-    }
-
-    const cacheKey = STORAGE_KEYS.CACHE_DASH_PREFIX + moduleId;
-    const cached = readJsonStorage(cacheKey, null);
-    if (cached && cached.ok) {
-      window.PortalDashboard.renderSubDashboard(mount, moduleId, cached, { onRetry: retry });
-    } else {
-      window.PortalDashboard.renderLoading(mount, moduleId);
-    }
-
     try {
-      const res = await apiGet('dashboard', { module: moduleId });
-      writeJsonStorage(cacheKey, res);
-      if (reqId !== state.activeDashReqId) return;
+      const outcome = await client.loadDashboard(moduleId, {
+        onCached: (cached) => {
+          window.PortalDashboard.renderSubDashboard(mount, moduleId, cached, { onRetry: retry });
+        },
+        onLoading: () => {
+          window.PortalDashboard.renderLoading(mount, moduleId);
+        }
+      });
+      if (outcome.status === 'stale' || outcome.status === 'unauthorized') return;
       const liveMount = document.getElementById('sub-dashboard-mount');
-      if (liveMount) {
-        window.PortalDashboard.renderSubDashboard(liveMount, moduleId, res, { onRetry: retry });
+      if (!liveMount) return;
+      if (outcome.status === 'offline-missing') {
+        window.PortalDashboard.renderError(liveMount, '離線預覽快照不包含此儀表板資料。', retry);
+      } else if (outcome.status === 'cached-fallback') {
+        showToast(`更新儀表板失敗，顯示快取資料：${outcome.error.message}`);
+      } else {
+        window.PortalDashboard.renderSubDashboard(liveMount, moduleId, outcome.data, { onRetry: retry });
       }
     } catch (err) {
-      if (reqId !== state.activeDashReqId || err.code === 'UNAUTHORIZED') return;
-      if (!cached) {
-        const liveMount = document.getElementById('sub-dashboard-mount');
-        if (liveMount) {
-          window.PortalDashboard.renderError(liveMount, `無法讀取儀表板資料：${err.message}`, retry);
-        }
-      } else {
-        showToast(`更新儀表板失敗，顯示快取資料：${err.message}`);
+      const liveMount = document.getElementById('sub-dashboard-mount');
+      if (liveMount) {
+        window.PortalDashboard.renderError(liveMount, `無法讀取儀表板資料：${err.message}`, retry);
       }
     }
   }
@@ -1002,7 +1217,7 @@
      ======================================================================== */
 
   function renderFavoritesView(container) {
-    const favItems = getFavoriteItems();
+    const favItems = client.getFavoriteItems();
     let html = `
       <div class="page-header">
         <div class="page-title-row">
@@ -1030,7 +1245,7 @@
   }
 
   function renderResourceCardHtml(item, opts) {
-    const isFav = state.favorites.includes(item.id);
+    const isFav = client.isFavorite(item.id);
     const showPath = opts && opts.showPath !== false && item.path;
     const isPinned = Boolean(opts && opts.isPinned);
     const safeUrl = sanitizeUrl(item.url);
@@ -1069,38 +1284,9 @@
     `;
   }
 
-  function getFavoriteItems() {
-    const out = [];
-    const seen = new Set();
-    state.favorites.forEach(id => {
-      if (seen.has(id)) return;
-      const entry = state.nodeIndex.get(id);
-      if (entry && entry.node.type !== 'folder') {
-        seen.add(id);
-        out.push(entry.node);
-        return;
-      }
-      const fallback = (state.bootstrap?.pinned || []).find(p => p.id === id)
-        || (state.bootstrap?.hotItems || []).find(h => h.id === id)
-        || (state.bootstrap?.recentFiles || []).find(r => r.id === id);
-      if (fallback) {
-        seen.add(id);
-        out.push(fallback);
-      }
-    });
-    return out;
-  }
-
   function toggleFavorite(fileId) {
-    const idx = state.favorites.indexOf(fileId);
-    if (idx === -1) {
-      state.favorites.push(fileId);
-      showToast('已加入我的常用收藏');
-    } else {
-      state.favorites.splice(idx, 1);
-      showToast('已從常用收藏移除');
-    }
-    writeJsonStorage(STORAGE_KEYS.FAVORITES, state.favorites);
+    const added = client.toggleFavorite(fileId);
+    showToast(added ? '已加入我的常用收藏' : '已從常用收藏移除');
     renderSidebar();
     renderCurrentView();
   }
@@ -1116,7 +1302,7 @@
 
     // 通行碼鎖嚴禁 Esc 繞過
     passcodeDialog?.addEventListener('cancel', e => {
-      if (!state.token || !state.bootstrap) e.preventDefault();
+      if (!client.getToken() || !client.getBootstrap()) e.preventDefault();
     });
 
     // Safari closedby light-dismiss fallback
@@ -1164,17 +1350,13 @@
 
     document.getElementById('settings-sync-btn')?.addEventListener('click', manualSync);
     document.getElementById('settings-clear-cache-btn')?.addEventListener('click', () => {
-      safeStorageRemove(STORAGE_KEYS.CACHE_BOOTSTRAP);
-      clearDashboardCaches();
+      client.clearAllCaches();
       showToast('已清除本機快取');
-      if (!isOffline && state.token) fetchBootstrap({ notify: true });
+      if (!isOffline && client.getToken()) fetchBootstrap({ notify: true });
     });
     document.getElementById('settings-logout-btn')?.addEventListener('click', () => {
       settingsDialog?.close();
-      safeStorageRemove(STORAGE_KEYS.TOKEN);
-      safeStorageRemove(STORAGE_KEYS.CACHE_BOOTSTRAP);
-      clearDashboardCaches();
-      state.token = '';
+      client.logout();
       if (isOffline) {
         showToast('離線預覽模式無需登出');
         return;
@@ -1219,7 +1401,7 @@
   function openSearchDialog() {
     const dialog = document.getElementById('search-dialog');
     const input = document.getElementById('search-input');
-    if (!dialog || !state.bootstrap) return;
+    if (!dialog || !client.getBootstrap()) return;
     state.searchState.query = '';
     state.searchState.selectedIdx = 0;
     if (input) input.value = '';
@@ -1257,8 +1439,9 @@
         pillEl.className = 'status-pill is-online';
       }
       if (syncEl) {
-        syncEl.textContent = state.bootstrap?.lastSyncedAt
-          ? formatDateTime(state.bootstrap.lastSyncedAt)
+        const lastTs = client.getBootstrap()?.lastSyncedAt;
+        syncEl.textContent = lastTs
+          ? formatDateTime(lastTs)
           : '尚未同步';
       }
       if (syncBtn) syncBtn.disabled = false;
@@ -1269,20 +1452,7 @@
     const list = document.getElementById('search-results-list');
     if (!list) return;
 
-    const q = state.searchState.query.trim().toLowerCase();
-    const filterType = state.searchState.type;
-
-    const matches = state.allItems.filter(entry => {
-      const node = entry.node;
-      if (filterType !== 'all' && getFilterGroup(node.type) !== filterType) return false;
-      if (!q) return true;
-      return (
-        (node.name || '').toLowerCase().includes(q) ||
-        (node.path || '').toLowerCase().includes(q)
-      );
-    });
-
-    const limited = q ? matches.slice(0, 60) : matches.filter(e => e.node.type !== 'folder').slice(0, 12);
+    const limited = client.search(state.searchState.query, state.searchState.type);
     state.searchState.results = limited;
     if (state.searchState.selectedIdx >= limited.length) {
       state.searchState.selectedIdx = Math.max(0, limited.length - 1);
@@ -1346,7 +1516,7 @@
 
     const safeUrl = sanitizeUrl(n.url);
     if (safeUrl !== '#') {
-      trackFileAccess(n);
+      client.trackFileAccess(n);
       window.open(safeUrl, '_blank', 'noopener,noreferrer');
     }
   }
@@ -1481,14 +1651,8 @@
 
       const trackLink = e.target.closest('a[data-track-id]');
       if (trackLink) {
-        const id = trackLink.dataset.trackId;
-        const entry = state.nodeIndex.get(id);
-        const item = entry
-          ? entry.node
-          : (state.bootstrap?.hotItems || []).find(h => h.id === id)
-            || (state.bootstrap?.pinned || []).find(p => p.id === id)
-            || (state.bootstrap?.recentFiles || []).find(r => r.id === id);
-        if (item) trackFileAccess(item);
+        const item = client.findFileById(trackLink.dataset.trackId);
+        if (item) client.trackFileAccess(item);
       }
     });
 
@@ -1618,24 +1782,6 @@
     }
   }
 
-  function getTypeIcon(type) {
-    return (TYPE_META[type] || TYPE_META.other).icon;
-  }
-
-  function getFilterGroup(type) {
-    return (TYPE_META[type] || TYPE_META.other).group;
-  }
-
-  function sanitizeUrl(raw) {
-    if (!raw || typeof raw !== 'string') return '#';
-    try {
-      const parsed = new URL(raw);
-      return (parsed.protocol === 'https:' || parsed.protocol === 'http:') ? parsed.href : '#';
-    } catch (e) {
-      return '#';
-    }
-  }
-
   function copyText(text) {
     if (!text || text === '#') return;
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -1737,12 +1883,4 @@
   function safeStorageRemove(key) {
     try { localStorage.removeItem(key); } catch (e) { /* ignore */ }
   }
-  function readJsonStorage(key, fallback) {
-    const raw = safeStorageGet(key);
-    if (!raw) return fallback;
-    try { return JSON.parse(raw); } catch (e) { return fallback; }
-  }
-  function writeJsonStorage(key, val) {
-    try { safeStorageSet(key, JSON.stringify(val)); } catch (e) { /* ignore */ }
-  }
-})();
+}(typeof window !== 'undefined' ? window : globalThis));

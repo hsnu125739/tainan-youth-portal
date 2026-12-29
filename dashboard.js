@@ -15,7 +15,6 @@
       label: '青少年行事曆',
       shortLabel: '行事曆',
       folderName: null,
-      folderId: null,
       description: '原表七日週次行事曆、每週固定服事與學校重要日程'
     },
     'church-life': {
@@ -23,7 +22,6 @@
       label: '召會生活統計',
       shortLabel: '召會生活',
       folderName: '1召會生活',
-      folderId: null,
       description: '52 週出席趨勢、人群結構、照顧區／大區基數對比與受浸來源'
     },
     campus: {
@@ -31,7 +29,6 @@
       label: '全臺南校園排',
       shortLabel: '校園排',
       folderName: '2校園經營',
-      folderId: null,
       description: '活躍排統計、本週未點名警示、4 指標週趨勢與單一校園追蹤'
     },
     conference: {
@@ -39,7 +36,6 @@
       label: '當期特會報名',
       shortLabel: '特會報名',
       folderName: '4寒暑假行動',
-      folderId: null,
       description: '19 大區報名人數、身分佔比、性別結構與特會時間表摘要'
     },
     derong: {
@@ -47,7 +43,6 @@
       label: '得榮少年趨勢',
       shortLabel: '得榮少年',
       folderName: '5得榮少年',
-      folderId: null,
       description: '歷期人數與增減率、申請年日／年度分布、留存率與月平均'
     }
   };
