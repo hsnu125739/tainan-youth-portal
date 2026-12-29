@@ -728,6 +728,7 @@
   const state = {
     route: { type: 'home', folderId: '', tab: 'files' },
     folderView: { filterType: 'all', sortBy: 'name', showArchive: false },
+    homeHotExpanded: false,
     searchState: { query: '', type: 'all', results: [], selectedIdx: 0 },
     mediaQueryDark: window.matchMedia('(prefers-color-scheme: dark)'),
     resizeTimer: null,
@@ -926,28 +927,32 @@
 
     if (proj.numbered.length > 0) {
       html += `<div class="nav-section-title">服事分類</div>`;
-      html += proj.numbered.map(renderSidebarNode).join('');
+      html += proj.numbered.map(vm => renderSidebarNode(vm, 0)).join('');
     }
     if (proj.others.length > 0) {
       html += `<div class="nav-section-title">其他資源庫</div>`;
-      html += proj.others.map(renderSidebarNode).join('');
+      html += proj.others.map(vm => renderSidebarNode(vm, 0)).join('');
     }
 
     container.innerHTML = html;
     container.querySelector('.tree-item.active')?.scrollIntoView({ block: 'nearest' });
   }
 
-  function renderSidebarNode(vm) {
+  function renderSidebarNode(vm, depth) {
     const { node, isActive, isAlbumRoot, isLoadingLazy, showLazyMore, showChildren, children } = vm;
     const dashMod = getDashboardModule(node);
-    const icon = getTypeIcon(isAlbumRoot ? 'image' : 'folder', node.isShortcut);
+    const numMatch = depth === 0 ? /^(\d+)\s*(.+)$/.exec(node.name) : null;
+    const icon = numMatch
+      ? `<span class="tree-num-badge" aria-hidden="true">${escapeHtml(numMatch[1])}</span>`
+      : getTypeIcon(isAlbumRoot ? 'image' : 'folder', node.isShortcut);
+    const displayName = numMatch ? numMatch[2] : node.name;
     const hash = `#drive/${encodeURIComponent(node.id)}`;
 
     let html = `
       <button type="button" class="tree-item ${isActive ? 'active' : ''} ${node.isArchive ? 'is-archive' : ''}" data-nav="${escapeAttr(hash)}" title="${escapeAttr(node.name)}">
         <span class="tree-item-label">
           <span class="tree-item-icon" aria-hidden="true">${icon}</span>
-          <span class="tree-item-text">${escapeHtml(node.name)}</span>
+          <span class="tree-item-text">${escapeHtml(displayName)}</span>
         </span>
         <span class="tree-meta">
           ${dashMod ? `<span class="tree-dot-dash" title="含數據儀表板" aria-label="含數據儀表板">📊</span>` : ''}
@@ -957,7 +962,7 @@
 
     if (showChildren) {
       html += `<div class="tree-subitems">`;
-      html += children.map(renderSidebarNode).join('');
+      html += children.map(c => renderSidebarNode(c, depth + 1)).join('');
       if (isLoadingLazy) {
         html += `<div class="tree-lazy-status">載入子資料夾中…</div>`;
       } else if (showLazyMore) {
@@ -1073,14 +1078,27 @@
       : (bs.lastSyncedAt ? `雲端更新於 ${formatDateTime(bs.lastSyncedAt)}` : '');
 
     let html = `
-      <!-- ① 整合式橫幅封面 + 公告 -->
-      <section class="hero-banner" aria-label="網站標題">
-        <div class="hero-banner-content">
-          <div class="hero-title-row">
-            <h1 class="hero-title">${escapeHtml(config.siteTitle || '臺南市召會青少年服事入口網站')}</h1>
-            ${syncLabel ? `<span class="hero-sync-meta">${escapeHtml(syncLabel)}</span>` : ''}
+      <!-- ① 精簡工作台標頭 + 寬版快速搜尋列 -->
+      <section class="home-workbench" aria-label="網站標題與快速搜尋">
+        <div class="home-workbench-top">
+          <h1 class="hero-title">${escapeHtml(config.siteTitle || '臺南市召會青少年服事入口網站')}</h1>
+          ${syncLabel ? `<span class="hero-sync-meta">${escapeHtml(syncLabel)}</span>` : ''}
+        </div>
+        <div class="home-search-row">
+          <button type="button" class="home-search-bar" id="home-search-trigger" aria-label="搜尋檔案與資料夾">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="8"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+            <span class="home-search-bar-text">搜尋報表、表單、PDF 或資料夾…</span>
+            <kbd class="home-search-kbd">Ctrl K</kbd>
+          </button>
+          <div class="home-quick-types" role="group" aria-label="依格式快速搜尋">
+            <button type="button" class="quick-type-chip" data-quick-search-type="spreadsheet">${getTypeIcon('spreadsheet')}試算表</button>
+            <button type="button" class="quick-type-chip" data-quick-search-type="form">${getTypeIcon('form')}表單</button>
+            <button type="button" class="quick-type-chip" data-quick-search-type="doc">${getTypeIcon('pdf')}文件與 PDF</button>
+            <button type="button" class="quick-type-chip" data-quick-search-type="presentation">${getTypeIcon('presentation')}簡報</button>
           </div>
-          <p class="hero-subtitle">自動對應 Google Drive 服事目錄、整合五大去識別化統計儀表板與跨裝置高頻常用排行。</p>
         </div>
       </section>
     `;
@@ -1100,7 +1118,7 @@
         <section aria-labelledby="sec-fav-title">
           <div class="section-header">
             <h2 class="section-title" id="sec-fav-title">⭐ 我的常用捷徑</h2>
-            <button type="button" class="section-subtitle" data-nav="#favorites">管理收藏 →</button>
+            <button type="button" class="section-action-link" data-nav="#favorites">管理收藏 →</button>
           </div>
           <div class="favorites-strip">
             ${favItems.map(item => `
@@ -1115,16 +1133,25 @@
       `;
     }
 
-    // ③ 🔥 大家最近常用（跨裝置高頻存取 Top 12）
+    // ③ 🔥 大家最近常用（預設顯示兩行 Top 1~8，可一鍵展開至 12）
     if (hotItems.length > 0) {
+      const cappedHot = hotItems.slice(0, 12);
+      const visibleHot = state.homeHotExpanded ? cappedHot : cappedHot.slice(0, 8);
       html += `
-        <section aria-labelledby="sec-hot-title">
+        <section class="home-band home-band--hot" aria-labelledby="sec-hot-title">
           <div class="section-header">
             <h2 class="section-title" id="sec-hot-title">🔥 大家最近常用</h2>
-            <span class="section-subtitle">近 30 天點擊與更新熱度 Top 12</span>
+            <div class="section-header-actions">
+              <span class="section-subtitle">近 30 天點擊與更新熱度 Top ${visibleHot.length}</span>
+              ${cappedHot.length > 8 ? `
+                <button type="button" class="section-action-link" id="toggle-hot-expand-btn" aria-expanded="${state.homeHotExpanded}">
+                  ${state.homeHotExpanded ? '收合至前 8 筆' : `顯示全部 ${cappedHot.length} 筆`}
+                </button>
+              ` : ''}
+            </div>
           </div>
           <div class="hot-grid">
-            ${hotItems.slice(0, 12).map((item, idx) => `
+            ${visibleHot.map((item, idx) => `
               <a class="hot-card" href="${escapeAttr(sanitizeUrl(item.url))}" target="_blank" rel="noopener noreferrer" data-track-id="${escapeAttr(item.id)}" title="${escapeAttr(item.name)}">
                 <span class="hot-rank ${idx < 3 ? 'is-top' : ''}">${idx + 1}</span>
                 <div class="hot-body">
@@ -1144,7 +1171,7 @@
     // ④ 📌 管理者置頂焦點（無置頂時完全隱藏不留白）
     if (pinnedItems.length > 0) {
       html += `
-        <section aria-labelledby="sec-pinned-title">
+        <section class="home-band home-band--pinned" aria-labelledby="sec-pinned-title">
           <div class="section-header">
             <h2 class="section-title" id="sec-pinned-title">📌 管理者置頂焦點</h2>
             <div class="carousel-nav-controls">
@@ -1227,6 +1254,10 @@
     }
 
     initFavoritesMarquee();
+    document.getElementById('toggle-hot-expand-btn')?.addEventListener('click', () => {
+      state.homeHotExpanded = !state.homeHotExpanded;
+      renderCurrentView();
+    });
     initHorizontalCarousel(
       document.getElementById('pinned-carousel'),
       document.getElementById('pinned-prev-btn'),
@@ -1600,36 +1631,43 @@
     const showPath = opts && opts.showPath !== false && item.path;
     const isPinned = Boolean(opts && opts.isPinned);
     const safeUrl = sanitizeUrl(item.url);
-    const meta = TYPE_META[item.type] || TYPE_META.other;
+    const typeKey = TYPE_META[item.type] ? item.type : 'other';
+    const meta = TYPE_META[typeKey];
+    const relTime = item.modifiedTime ? formatRelativeTime(item.modifiedTime) : '';
+    const isFresh = relTime === '剛剛' || relTime === '今天' || relTime.endsWith('分鐘前');
 
     return `
-      <article class="resource-card">
-        <div class="resource-main">
-          <div class="resource-badge-row">
-            <span class="type-pill">
-              ${getTypeIcon(item.type, item.isShortcut)}
-              <span>${escapeHtml(meta.label)}</span>
-              ${item.isShortcut ? '<span>· 捷徑</span>' : ''}
-            </span>
-            ${isPinned ? `<span class="pinned-star">📌 置頂</span>` : ''}
+      <article class="resource-card resource-card--${typeKey}">
+        <a class="resource-card-link" href="${escapeAttr(safeUrl)}" target="_blank" rel="noopener noreferrer" data-track-id="${escapeAttr(item.id)}" title="${escapeAttr(item.name)}">
+          <div class="resource-main">
+            <div class="resource-badge-row">
+              <span class="type-pill type-pill--${typeKey}">
+                ${getTypeIcon(item.type, item.isShortcut)}
+                <span>${escapeHtml(meta.label)}</span>
+                ${item.isShortcut ? '<span>· 捷徑</span>' : ''}
+              </span>
+              ${isPinned ? `<span class="pinned-star">📌 置頂</span>` : ''}
+            </div>
+            <h3 class="resource-title">${escapeHtml(item.name)}</h3>
+            ${showPath ? `<div class="resource-path" title="${escapeAttr(item.path)}">${escapeHtml(item.path)}</div>` : ''}
           </div>
-          <h3 class="resource-title">${escapeHtml(item.name)}</h3>
-          ${showPath ? `<div class="resource-path" title="${escapeAttr(item.path)}">${escapeHtml(item.path)}</div>` : ''}
-          ${item.modifiedTime ? `<div class="resource-time">更新：${escapeHtml(formatRelativeTime(item.modifiedTime))}</div>` : ''}
-        </div>
-        <div class="resource-footer">
-          <div class="action-btn-group">
-            <button type="button" class="card-action-btn ${isFav ? 'is-fav' : ''}" data-fav-id="${escapeAttr(item.id)}" aria-pressed="${isFav}" title="${isFav ? '取消收藏' : '加入收藏'}">
-              ${isFav ? '⭐ 已收藏' : '☆ 收藏'}
-            </button>
-            <button type="button" class="card-action-btn" data-copy-url="${escapeAttr(safeUrl)}" title="複製連結">
-              📋 複製
-            </button>
+          <div class="resource-meta-footer">
+            ${relTime ? `<span class="resource-time${isFresh ? ' is-fresh' : ''}">更新：${escapeHtml(relTime)}</span>` : '<span></span>'}
+            <span class="resource-open-hint" aria-hidden="true">↗</span>
           </div>
-          <a href="${escapeAttr(safeUrl)}" target="_blank" rel="noopener noreferrer" class="open-external-btn" data-track-id="${escapeAttr(item.id)}">
-            <span>開啟</span>
-            <span aria-hidden="true">↗</span>
-          </a>
+        </a>
+        <div class="resource-quick-actions">
+          <button type="button" class="card-icon-btn ${isFav ? 'is-fav' : ''}" data-fav-id="${escapeAttr(item.id)}" aria-pressed="${isFav}" aria-label="${isFav ? '取消收藏' : '加入收藏'}" title="${isFav ? '取消收藏' : '加入收藏'}">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="${isFav ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon>
+            </svg>
+          </button>
+          <button type="button" class="card-icon-btn" data-copy-url="${escapeAttr(safeUrl)}" aria-label="複製連結" title="複製連結">
+            <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+            </svg>
+          </button>
         </div>
       </article>
     `;
@@ -1749,12 +1787,17 @@
     input?.focus();
   }
 
-  function openSearchDialog() {
+  function openSearchDialog(initialType) {
     const dialog = document.getElementById('search-dialog');
     const input = document.getElementById('search-input');
     if (!dialog || !client.getBootstrap()) return;
     state.searchState.query = '';
     state.searchState.selectedIdx = 0;
+    const nextType = typeof initialType === 'string' && initialType ? initialType : 'all';
+    state.searchState.type = nextType;
+    document.querySelectorAll('#search-filter-bar [data-search-type]').forEach(el => {
+      el.classList.toggle('is-active', el.dataset.searchType === nextType);
+    });
     if (input) input.value = '';
     if (!dialog.open) dialog.showModal();
     renderSearchResults();
@@ -1953,17 +1996,28 @@
     document.getElementById('sidebar-collapse-btn')?.addEventListener('click', toggleSidebar);
     document.getElementById('topbar-toggle-sidebar')?.addEventListener('click', toggleSidebar);
     document.getElementById('sidebar-backdrop')?.addEventListener('click', closeMobileSidebar);
-    document.getElementById('topbar-search-btn')?.addEventListener('click', openSearchDialog);
+    document.getElementById('topbar-search-btn')?.addEventListener('click', () => openSearchDialog());
     document.getElementById('theme-toggle-btn')?.addEventListener('click', toggleThemeTwoState);
     document.getElementById('topbar-settings-btn')?.addEventListener('click', openSettingsDialog);
 
     document.getElementById('mobile-nav-home')?.addEventListener('click', () => navigateTo('#'));
     document.getElementById('mobile-nav-menu')?.addEventListener('click', toggleSidebar);
     document.getElementById('mobile-nav-fav')?.addEventListener('click', () => navigateTo('#favorites'));
-    document.getElementById('mobile-nav-search')?.addEventListener('click', openSearchDialog);
+    document.getElementById('mobile-nav-search')?.addEventListener('click', () => openSearchDialog());
 
-    // 全域事件委派：導航、收藏、複製、檔案點擊追蹤、資料夾篩選
+    // 全域事件委派：導航、快捷搜尋、收藏、複製、檔案點擊追蹤、資料夾篩選
     document.addEventListener('click', e => {
+      if (e.target.closest('#home-search-trigger')) {
+        openSearchDialog();
+        return;
+      }
+
+      const quickSearchBtn = e.target.closest('[data-quick-search-type]');
+      if (quickSearchBtn) {
+        openSearchDialog(quickSearchBtn.dataset.quickSearchType);
+        return;
+      }
+
       const navEl = e.target.closest('[data-nav]');
       if (navEl) {
         e.preventDefault();
