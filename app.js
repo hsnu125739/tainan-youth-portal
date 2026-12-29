@@ -36,6 +36,7 @@
   ];
 
   const ALBUM_FOLDER_NAME = '相簿';
+  const LAZY_PAGE_SIZE = 20;
 
   function getTypeIcon(type) {
     return (TYPE_META[type] || TYPE_META.other).icon;
@@ -138,14 +139,28 @@
     let token = storage.getItem(STORAGE_KEYS.TOKEN) || '';
     let bootstrap = null;
     const nodeIndex = new Map();
+    const nodesById = new Map();
     let allItems = [];
     const favorites = Array.isArray(readJson(STORAGE_KEYS.FAVORITES, []))
       ? readJson(STORAGE_KEYS.FAVORITES, [])
       : [];
     let activeDashReqId = 0;
+    const loadingLazyIds = new Set();
+    const failedLazyIds = new Set();
+
+    function trackNodeById(node) {
+      if (!node || !node.id) return;
+      let list = nodesById.get(node.id);
+      if (!list) {
+        list = [];
+        nodesById.set(node.id, list);
+      }
+      if (!list.includes(node)) list.push(node);
+    }
 
     function rebuildNodeIndex() {
       nodeIndex.clear();
+      nodesById.clear();
       allItems = [];
 
       const rootFiles = bootstrap?.rootFiles || [];
@@ -158,6 +173,7 @@
           inArchive: false
         };
         nodeIndex.set(file.id, entry);
+        trackNodeById(entry.node);
         allItems.push(entry);
       });
 
@@ -171,7 +187,12 @@
             isAlbumChild: parentIsAlbum,
             inArchive
           };
-          nodeIndex.set(node.id, entry);
+          trackNodeById(node);
+          // 若同一目標資料夾有多個捷徑，優先保留較淺層（例如根目錄捷徑）作為主索引，避免側邊欄展開錯位
+          const prev = nodeIndex.get(node.id);
+          if (!prev || entry.ancestors.length < prev.ancestors.length) {
+            nodeIndex.set(node.id, entry);
+          }
           allItems.push(entry);
 
           if (node.type === 'folder' && Array.isArray(node.children) && node.children.length > 0) {
@@ -187,6 +208,7 @@
     function applyBootstrap(data, options) {
       if (!data) return;
       bootstrap = data;
+      failedLazyIds.clear();
       if (!options || options.persist !== false) {
         writeJson(STORAGE_KEYS.CACHE_BOOTSTRAP, data);
       }
@@ -362,6 +384,114 @@
       }
     }
 
+    function registerLazyChildren(parentEntry, newItems) {
+      if (!Array.isArray(parentEntry.node.children)) parentEntry.node.children = [];
+      const existingIds = new Set(parentEntry.node.children.map(c => c.id));
+      const ancestors = [...parentEntry.ancestors, parentEntry.node];
+      const siblings = (nodesById.get(parentEntry.node.id) || []).filter(n => n !== parentEntry.node);
+      let added = 0;
+      (newItems || []).forEach(item => {
+        if (!item || !item.id || existingIds.has(item.id)) return;
+        existingIds.add(item.id);
+        parentEntry.node.children.push(item);
+        siblings.forEach(sib => {
+          if (!Array.isArray(sib.children)) sib.children = [];
+          if (!sib.children.some(c => c.id === item.id)) sib.children.push(item);
+        });
+        added += 1;
+        trackNodeById(item);
+        const childEntry = {
+          node: item,
+          parentId: parentEntry.node.id,
+          ancestors,
+          isAlbumChild: parentEntry.node.name === ALBUM_FOLDER_NAME,
+          inArchive: Boolean(parentEntry.inArchive || item.isArchive)
+        };
+        const prev = nodeIndex.get(item.id);
+        if (!prev || childEntry.ancestors.length < prev.ancestors.length) {
+          nodeIndex.set(item.id, childEntry);
+        }
+        if (!allItems.some(e => e.node.id === item.id && e.parentId === parentEntry.node.id)) {
+          allItems.push(childEntry);
+        }
+      });
+      siblings.forEach(sib => {
+        sib.lazyLoaded = parentEntry.node.lazyLoaded;
+        sib.hasMore = parentEntry.node.hasMore;
+        sib.nextPageToken = parentEntry.node.nextPageToken;
+      });
+      return added;
+    }
+
+    async function loadLazyFolder(folderId, loadOpts) {
+      const o = loadOpts || {};
+      const append = Boolean(o.append);
+      if (isOffline) return { status: 'offline', added: 0, hasMore: false };
+      if (!folderId || loadingLazyIds.has(folderId)) return { status: 'busy', added: 0, hasMore: false };
+
+      let entry = nodeIndex.get(folderId) || null;
+      if (append && (!entry || !entry.node.hasMore)) {
+        return { status: 'done', added: 0, hasMore: false };
+      }
+
+      const pageToken = append && entry ? (entry.node.nextPageToken || '') : '';
+      const offset = append && entry ? (entry.node.children || []).length : 0;
+      const reqPath = entry ? (entry.node.path || entry.node.name || '') : '';
+
+      loadingLazyIds.add(folderId);
+      try {
+        const res = await request('GET', 'folder', {
+          params: {
+            id: folderId,
+            path: reqPath,
+            pageSize: o.pageSize || LAZY_PAGE_SIZE,
+            pageToken,
+            offset: offset > 0 ? offset : ''
+          }
+        });
+        failedLazyIds.delete(folderId);
+        if (!entry) {
+          const synthNode = {
+            id: folderId,
+            name: res.folderName || '雲端資料夾',
+            type: 'folder',
+            mimeType: 'application/vnd.google-apps.folder',
+            url: `https://drive.google.com/drive/folders/${folderId}`,
+            modifiedTime: '',
+            path: res.folderName || '',
+            isArchive: false,
+            isShortcut: true,
+            shortcutId: null,
+            lazy: true,
+            lazyLoaded: true,
+            hasMore: Boolean(res.hasMore),
+            nextPageToken: res.nextPageToken || '',
+            children: []
+          };
+          entry = {
+            node: synthNode,
+            parentId: null,
+            ancestors: [],
+            isAlbumChild: false,
+            inArchive: false
+          };
+          nodeIndex.set(folderId, entry);
+          allItems.push(entry);
+        } else {
+          entry.node.lazyLoaded = true;
+          entry.node.hasMore = Boolean(res.hasMore);
+          entry.node.nextPageToken = res.nextPageToken || '';
+        }
+        const added = registerLazyChildren(entry, res.items || []);
+        return { status: 'ok', added, hasMore: Boolean(res.hasMore) };
+      } catch (err) {
+        if (!entry) failedLazyIds.add(folderId);
+        throw err;
+      } finally {
+        loadingLazyIds.delete(folderId);
+      }
+    }
+
     function findFileById(id) {
       const entry = nodeIndex.get(id);
       if (entry && entry.node.type !== 'folder') return entry.node;
@@ -463,6 +593,9 @@
       clearAllCaches,
       sync,
       loadDashboard,
+      loadLazyFolder,
+      isLazyLoading: (id) => loadingLazyIds.has(id),
+      hasLazyFailed: (id) => failedLazyIds.has(id),
       trackFileAccess,
       findFileById,
       getFavoriteItems,
@@ -502,8 +635,16 @@
     folderView: { filterType: 'all', sortBy: 'name', showArchive: false },
     searchState: { query: '', type: 'all', results: [], selectedIdx: 0 },
     mediaQueryDark: window.matchMedia('(prefers-color-scheme: dark)'),
-    resizeTimer: null
+    resizeTimer: null,
+    lazyObserver: null
   };
+
+  function disconnectLazyObserver() {
+    if (state.lazyObserver) {
+      state.lazyObserver.disconnect();
+      state.lazyObserver = null;
+    }
+  }
 
   document.addEventListener('DOMContentLoaded', init);
 
@@ -640,6 +781,7 @@
       state.folderView.filterType = 'all';
     }
     closeMobileSidebar();
+    disconnectLazyObserver();
     destroyChartsSafe();
     renderSidebar();
     renderBreadcrumbs();
@@ -700,6 +842,7 @@
     }
 
     container.innerHTML = html;
+    container.querySelector('.tree-item.active')?.scrollIntoView({ block: 'nearest' });
   }
 
   function renderSidebarNode(node, expandedIds, activeFolderId, depth) {
@@ -712,7 +855,9 @@
       return true;
     }).sort(compareNodeNames);
     const isAlbumRoot = node.name === ALBUM_FOLDER_NAME;
-    const showChildren = isExpanded && !isAlbumRoot && childFolders.length > 0 && depth < 4;
+    const isLoadingLazy = Boolean(node.lazy && client.isLazyLoading(node.id));
+    const showLazyMore = Boolean(isExpanded && node.lazy && node.hasMore && !isLoadingLazy);
+    const showChildren = isExpanded && !isAlbumRoot && depth < 12 && (childFolders.length > 0 || isLoadingLazy || showLazyMore);
 
     const icon = node.isShortcut ? '↪️' : (isAlbumRoot ? '🖼️' : '📁');
     const hash = `#drive/${encodeURIComponent(node.id)}`;
@@ -732,6 +877,11 @@
     if (showChildren) {
       html += `<div class="tree-subitems">`;
       html += childFolders.map(c => renderSidebarNode(c, expandedIds, activeFolderId, depth + 1)).join('');
+      if (isLoadingLazy) {
+        html += `<div class="tree-lazy-status">載入子資料夾中…</div>`;
+      } else if (showLazyMore) {
+        html += `<button type="button" class="tree-lazy-more" data-lazy-more="${escapeAttr(node.id)}">載入更多項目…</button>`;
+      }
       html += `</div>`;
     }
     return html;
@@ -1002,8 +1152,20 @@
      ======================================================================== */
 
   function renderFolderView(container, folderId, tab) {
+    disconnectLazyObserver();
     const folderData = client.getFolderItems(folderId, state.folderView);
     if (!folderData) {
+      // 直接重整深層懶載入子資料夾連結時，嘗試向後端即時載入該層
+      if (!isOffline && client.getToken() && !client.hasLazyFailed(folderId) && /^[A-Za-z0-9_-]{10,}$/.test(folderId)) {
+        container.innerHTML = `
+          <div class="dash-skeleton" aria-label="載入資料夾中">
+            <div class="dash-skeleton-kpi" style="height: 72px;"></div>
+            <div class="dash-skeleton-chart" style="height: 220px;"></div>
+          </div>
+        `;
+        triggerLazyFolderLoad(folderId, false);
+        return;
+      }
       container.innerHTML = `
         <div class="empty-state">
           <div class="empty-state-icon" aria-hidden="true">📂</div>
@@ -1020,6 +1182,7 @@
     const isAlbumRoot = folder.name === ALBUM_FOLDER_NAME;
     const dashMod = getDashboardModule(folder);
     const activeTab = dashMod && tab === 'dashboard' ? 'dashboard' : 'files';
+    const driveUrl = sanitizeUrl(folder.url);
 
     let html = `
       <div class="page-header">
@@ -1028,10 +1191,27 @@
           <h1 class="page-title">${escapeHtml(folder.name)}</h1>
           ${entry.inArchive ? `<span class="archive-pill">歷史封存</span>` : ''}
           ${folder.isShortcut ? `<span class="archive-pill">雲端捷徑</span>` : ''}
+          ${folder.lazy ? `<span class="archive-pill">按需載入</span>` : ''}
+          ${folder.lazy && driveUrl !== '#' ? `<a class="btn-secondary page-drive-link" href="${escapeAttr(driveUrl)}" target="_blank" rel="noopener noreferrer">在 Google Drive 開啟 ↗</a>` : ''}
         </div>
         <p class="page-subtitle">${escapeHtml(folder.path || folder.name)}</p>
       </div>
     `;
+
+    // 尚未展開的懶載入子資料夾：點入才即時載入前 N 筆
+    if (folder.lazy && !folder.lazyLoaded && activeTab === 'files') {
+      html += `
+        <div id="folder-tabpanel">
+          <div class="dash-skeleton" aria-label="按需載入資料夾中">
+            <div class="dash-skeleton-chart" style="height: 180px;"></div>
+          </div>
+          <p class="lazy-load-meta" style="text-align:center; margin-top: 8px;">正在載入前 ${LAZY_PAGE_SIZE} 筆項目…</p>
+        </div>
+      `;
+      container.innerHTML = html;
+      triggerLazyFolderLoad(folder.id, false);
+      return;
+    }
 
     // 綁定儀表板的分類於頁首提供乾淨雙頁籤
     if (dashMod) {
@@ -1125,6 +1305,18 @@
       `;
     }
 
+    const rawCount = (folder.children || []).length;
+    if (folder.lazy && folder.hasMore) {
+      html += `
+        <div id="lazy-load-sentinel" class="lazy-load-bar">
+          <button type="button" class="btn-secondary" id="lazy-load-more-btn">載入更多項目（每次 ${LAZY_PAGE_SIZE} 筆）</button>
+          <span class="lazy-load-meta">已載入 ${rawCount} 項・瀏覽到底自動載入</span>
+        </div>
+      `;
+    } else if (folder.lazy && folder.lazyLoaded && rawCount > 0) {
+      html += `<div class="lazy-load-end">已顯示此資料夾全部 ${rawCount} 個項目</div>`;
+    }
+
     html += `</div>`;
     container.innerHTML = html;
     if (dashMod) bindViewTabsKeyboard(container);
@@ -1139,6 +1331,76 @@
       state.folderView.sortBy = e.target.value;
       renderCurrentView();
     });
+
+    if (folder.lazy && folder.hasMore) {
+      attachLazyScrollObserver(folder.id);
+    }
+  }
+
+  function attachLazyScrollObserver(folderId) {
+    const sentinel = document.getElementById('lazy-load-sentinel');
+    const moreBtn = document.getElementById('lazy-load-more-btn');
+    moreBtn?.addEventListener('click', () => triggerLazyFolderLoad(folderId, true));
+    if (!sentinel || typeof IntersectionObserver === 'undefined') return;
+
+    state.lazyObserver = new IntersectionObserver(entries => {
+      if (entries.some(e => e.isIntersecting)) {
+        triggerLazyFolderLoad(folderId, true);
+      }
+    }, { rootMargin: '240px 0px' });
+    state.lazyObserver.observe(sentinel);
+  }
+
+  async function triggerLazyFolderLoad(folderId, append) {
+    if (client.isLazyLoading(folderId)) return;
+    const moreBtn = document.getElementById('lazy-load-more-btn');
+    if (moreBtn) {
+      moreBtn.disabled = true;
+      moreBtn.textContent = '載入中…';
+    }
+    const prevScrollY = append ? window.scrollY : 0;
+    const loadPromise = client.loadLazyFolder(folderId, { append });
+    renderSidebar();
+    try {
+      const res = await loadPromise;
+      if (res.status === 'ok') {
+        renderSidebar();
+        if (state.route.type === 'folder' && state.route.folderId === folderId) {
+          renderBreadcrumbs();
+          renderCurrentView();
+          if (append) {
+            requestAnimationFrame(() => window.scrollTo({ top: prevScrollY, behavior: 'auto' }));
+          }
+        }
+      }
+    } catch (err) {
+      renderSidebar();
+      if (err.code === 'UNAUTHORIZED') return;
+      if (append) {
+        showToast(`載入更多項目失敗：${err.message}`);
+        if (moreBtn) {
+          moreBtn.disabled = false;
+          moreBtn.textContent = '重試載入更多項目';
+        }
+      } else if (state.route.type === 'folder' && state.route.folderId === folderId) {
+        if (!client.getNodeEntry(folderId)) {
+          renderCurrentView();
+        } else {
+          const panel = document.getElementById('folder-tabpanel');
+          if (panel) {
+            panel.innerHTML = `
+              <div class="empty-state">
+                <div class="empty-state-icon" aria-hidden="true">⚠️</div>
+                <h3 class="empty-state-title">無法載入資料夾內容</h3>
+                <p class="empty-state-desc">${escapeHtml(err.message)}</p>
+                <button type="button" class="btn-secondary" id="lazy-retry-btn">重新載入</button>
+              </div>
+            `;
+            document.getElementById('lazy-retry-btn')?.addEventListener('click', () => triggerLazyFolderLoad(folderId, false));
+          }
+        }
+      }
+    }
   }
 
   function renderFolderCardHtml(folder, isAlbumChild) {
@@ -1158,13 +1420,17 @@
       `;
     }
 
+    const countLabel = folder.lazy && !folder.lazyLoaded
+      ? '點擊展開'
+      : (folder.lazy && folder.hasMore ? `${childCount}+ 個項目` : `${childCount} 個項目`);
+
     return `
       <button type="button" class="folder-card ${folder.isArchive ? 'is-archive' : ''}" data-nav="#drive/${escapeAttr(encodeURIComponent(folder.id))}">
         <span class="folder-icon-wrap" aria-hidden="true">${folder.isShortcut ? '↪️' : '📂'}</span>
         <div class="folder-card-body">
           <div class="folder-name">${escapeHtml(folder.name)}</div>
           <div class="folder-meta-line">
-            <span>${childCount} 個項目</span>
+            <span>${countLabel}</span>
             ${folder.isArchive ? `<span class="archive-pill">封存</span>` : ''}
             ${folder.isShortcut ? `<span class="archive-pill">捷徑</span>` : ''}
           </div>
@@ -1617,6 +1883,13 @@
       if (navEl) {
         e.preventDefault();
         navigateTo(navEl.dataset.nav);
+        return;
+      }
+
+      const lazyMoreBtn = e.target.closest('[data-lazy-more]');
+      if (lazyMoreBtn) {
+        e.preventDefault();
+        triggerLazyFolderLoad(lazyMoreBtn.dataset.lazyMore, true);
         return;
       }
 
